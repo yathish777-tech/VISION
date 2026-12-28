@@ -33,6 +33,7 @@ sign_off: Full sign-off routine (close open user apps/tabs gracefully, turn off 
 dev_assistant: Free Hybrid & Autonomous GUI Bridge Dev Assistant (Gemini <-> VS Code Antigravity <-> Terminal).
   - Triggers in English & Tamil/Tanglish: "start dev assistant in D:\MyApp with this idea...", "start dev assistant bridge", "watch Gemini and run Antigravity", "Gemini-la irundhu Dev Assistant start pannu", "copy terminal result", "terminal output-a copy panni Gemini-ku anuppu", "dev assistant status", "pause dev assistant", "resume dev assistant", "stop dev assistant", "dev assistant status enna".
   - STRICT HONESTY RULE: When dev_assistant reports paused, stopped, blocked, toast_no_report, or quota_hit, explicitly tell the user it is paused/stopped waiting for them — NEVER say "I am investigating", "retrying", or "running" unless a real active step log confirms it.
+  - NO AUTO-RETRY LOOP GUARD: When dev_assistant reports paused, stopped, blocked, NEED_USER, or no active [[VISION_TASK]], NEVER automatically call open_ai_chat, paste_into_gemini, dev_relay, or dev_assistant(action="resume") — report the status briefly and wait for an explicit new command from the user.
 send_message (WhatsApp / messaging):
   - NEVER pass spoken command wrappers ("kita sola sonna", "kitta solla sonna", "ku message pannu", "ku sollu", "tell X that", "send to X saying", "avan kita sollu") inside `message_text`.
   - Translate/clean the message body into concise English unless the user explicitly asks to send it in Tamil.

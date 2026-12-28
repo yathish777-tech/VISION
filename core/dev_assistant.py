@@ -190,14 +190,29 @@ def parse_vision_task_block(text: str) -> Optional[dict[str, Any]]:
     if task_type not in ("PROMPT", "COMMAND", "DONE", "NEED_USER"):
         return None
 
+    # Ignore protocol template placeholder/example blocks
+    root_dir_val = meta.get("ROOT_DIR", "").strip().strip('"').strip("'")
+    title_val = meta.get("TITLE", "").strip()
+    reason_val = meta.get("REASON", "").strip()
+    summary_val = meta.get("SUMMARY", "").strip()
+    if (
+        "d:\\your\\project\\path" in root_dir_val.lower()
+        or title_val.lower() == "short phase title"
+        or reason_val.lower() == "short reason why you need my input"
+        or summary_val.lower() == "brief summary of what was completed"
+        or "<exact prompt for vs code antigravity>" in body.lower()
+        or "<single safe shell command" in body.lower()
+    ):
+        return None
+
     digest = hashlib.sha256(inner.encode("utf-8", errors="ignore")).hexdigest()[:16]
     return {
         "type": task_type,
-        "root_dir": meta.get("ROOT_DIR", "").strip().strip('"').strip("'"),
+        "root_dir": root_dir_val,
         "phase": meta.get("PHASE", "").strip(),
-        "title": meta.get("TITLE", "").strip(),
-        "summary": meta.get("SUMMARY", "").strip(),
-        "reason": meta.get("REASON", "").strip(),
+        "title": title_val,
+        "summary": summary_val,
+        "reason": reason_val,
         "body": body,
         "hash": digest,
     }
@@ -627,6 +642,9 @@ class DevAssistantController:
             "pending_command": "",
             "last_command_result": "",
             "last_seen_task_hash": "",
+            "unchanged_resume_count": 0,
+            "last_paused_text_hash": "",
+            "last_paused_frame_hash": "",
             "last_event": "Idle.",
             "updated_at": _now_iso(),
             "quota": {},
@@ -732,7 +750,7 @@ class DevAssistantController:
                 try:
                     say_fn = getattr(active_player, "request_say", None)
                     if callable(say_fn):
-                        say_fn(safe_msg)
+                        say_fn(f"{safe_msg} (do not call any tool)")
                 except Exception:
                     pass
 
@@ -1328,6 +1346,11 @@ class DevAssistantController:
                                     no_task_polls = 0
                                     last_raw_text_hash = ""
                                     awaiting_gemini_reply = False
+                                    with self._lock:
+                                        self._state["unchanged_resume_count"] = 0
+                                        self._state["last_paused_text_hash"] = ""
+                                        self._state["last_paused_frame_hash"] = ""
+                                        self._save_state()
                                     task = parsed
                                     break
                             else:
@@ -1358,13 +1381,40 @@ class DevAssistantController:
                                 )
                                 if no_task_polls >= max_no_task_polls or repeated:
                                     with self._lock:
-                                        self._state["status"] = "paused"
+                                        prev_p_hash = str(self._state.get("last_paused_text_hash") or "")
+                                        same_as_prev_pause = bool(raw_hash and raw_hash == prev_p_hash)
+                                        urc = int(self._state.get("unchanged_resume_count") or 0)
+                                        if same_as_prev_pause:
+                                            urc += 1
+                                        else:
+                                            urc = 1
+                                        self._state["last_paused_text_hash"] = raw_hash
+                                        self._state["last_paused_frame_hash"] = last_gemini_frame_hash
+                                        self._state["unchanged_resume_count"] = urc
+                                        if urc >= 2:
+                                            self._state["status"] = "stopped"
+                                            self._state["unchanged_resume_count"] = 0
+                                        else:
+                                            self._state["status"] = "paused"
                                         self._save_state()
+
+                                    if urc >= 2:
+                                        self._pause_event.clear()
+                                        self._emit_status("idle", "Stopped (no task)")
+                                        self._notify(
+                                            player,
+                                            "Dev Assistant stopped after repeated resumes with no new [[VISION_TASK]] in Gemini. "
+                                            "Prepare a task in Gemini and start a fresh bridge when ready.",
+                                            speak=True,
+                                            level="warning",
+                                        )
+                                        return
+
                                     self._emit_status("paused", "Paused: No [[VISION_TASK]] in Gemini")
                                     self._notify(
                                         player,
-                                        "Paused: Gemini's latest message has no [[VISION_TASK]] task block. "
-                                        "Paste the protocol prompt in Gemini, then say 'resume dev assistant'.",
+                                        "Dev Assistant paused: no active [[VISION_TASK]] block found in Gemini. "
+                                        "Waiting for manual user action.",
                                         speak=True,
                                         level="warning",
                                     )
@@ -1745,6 +1795,8 @@ class DevAssistantController:
                 return "Dev Assistant worker is already running."
 
             if act == "resume" and self._state.get("mode") == "gui_bridge":
+                if self._state.get("status") == "stopped":
+                    return "Dev Assistant is stopped — start a fresh bridge once a [[VISION_TASK]] is ready in Gemini."
                 self._pause_event.clear()
                 with self._lock:
                     self._state["status"] = "watching_gemini"
@@ -1763,11 +1815,15 @@ class DevAssistantController:
             if use_bridge:
                 with self._lock:
                     self._state["mode"] = "gui_bridge"
+                    self._state["status"] = "watching_gemini"
                     self._state["phases"] = []
                     self._state["current_phase"] = 0
                     self._state["total_phases"] = 0
                     self._state["project_name"] = "gui_bridge"
                     self._state["pending_command"] = ""
+                    self._state["unchanged_resume_count"] = 0
+                    self._state["last_paused_text_hash"] = ""
+                    self._state["last_paused_frame_hash"] = ""
                     self._state["last_event"] = "Started GUI bridge"
                     if root_dir.strip():
                         self._state["root_dir"] = root_dir.strip().strip('"').strip("'")
