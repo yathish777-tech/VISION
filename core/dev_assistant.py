@@ -139,39 +139,57 @@ def _extract_retry_hint(exc: BaseException) -> str:
 
 
 def parse_vision_task_block(text: str) -> Optional[dict[str, Any]]:
-    """Parse a structured `[[VISION_TASK]] ... [[/VISION_TASK]]` block.
+    """Parse the last structured `[[VISION_TASK]] ... [[/VISION_TASK]]` block.
 
-    Returns a dict with `type`, `root_dir`, `phase`, `title`, `summary`, `reason`,
-    `body`, and `hash`, or `None` when no valid block exists.
+    Supports both `---`-separated headers and header-only transitions where the
+    first non-header line starts `body`.
     """
     norm = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    m = _VISION_TASK_RE.search(norm)
-    if not m:
+    matches = list(_VISION_TASK_RE.finditer(norm))
+    if not matches:
         return None
 
-    inner = m.group(1).strip()
+    inner = matches[-1].group(1).strip()
     if not inner:
         return None
 
+    header_re = re.compile(r"^(TYPE|ROOT_DIR|PHASE|TITLE|SUMMARY|REASON)\s*:\s*(.*)$", re.IGNORECASE)
+    meta: dict[str, str] = {}
+    body_lines: list[str] = []
+
     if "\n---\n" in inner:
         header_raw, body_raw = inner.split("\n---\n", 1)
+        for line in header_raw.splitlines():
+            hm = header_re.match(line.strip())
+            if hm:
+                meta[hm.group(1).upper()] = hm.group(2).strip()
+        body = body_raw.strip()
     elif "\n---" in inner and inner.rstrip().endswith("---"):
         header_raw, body_raw = inner.split("\n---", 1)
+        for line in header_raw.splitlines():
+            hm = header_re.match(line.strip())
+            if hm:
+                meta[hm.group(1).upper()] = hm.group(2).strip()
+        body = body_raw.strip()
     else:
-        header_raw, body_raw = inner, ""
-
-    meta: dict[str, str] = {}
-    for line in header_raw.splitlines():
-        if ":" not in line:
-            continue
-        k, v = line.split(":", 1)
-        meta[k.strip().upper()] = v.strip()
+        in_body = False
+        for line in inner.splitlines():
+            if not in_body:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                hm = header_re.match(stripped)
+                if hm:
+                    meta[hm.group(1).upper()] = hm.group(2).strip()
+                    continue
+                in_body = True
+            body_lines.append(line)
+        body = "\n".join(body_lines).strip()
 
     task_type = meta.get("TYPE", "").upper()
     if task_type not in ("PROMPT", "COMMAND", "DONE", "NEED_USER"):
         return None
 
-    body = body_raw.strip()
     digest = hashlib.sha256(inner.encode("utf-8", errors="ignore")).hexdigest()[:16]
     return {
         "type": task_type,
@@ -533,6 +551,7 @@ class DevAssistantController:
         toast_flush_wait_s: float = DEFAULT_TOAST_FLUSH_WAIT_S,
         gemini_wait_poll_s: float = DEFAULT_GEMINI_WAIT_POLL_S,
         gemini_stall_timeout_s: float = DEFAULT_GEMINI_STALL_TIMEOUT_S,
+        gemini_reply_settle_s: float = 8.0,
         daily_request_cap: int = DEFAULT_DAILY_REQUEST_CAP,
         warn_ratio: float = DEFAULT_WARN_RATIO,
         rpm_cap: int = DEFAULT_RPM_CAP,
@@ -556,6 +575,7 @@ class DevAssistantController:
         self._toast_flush_wait_s = max(0.0, float(toast_flush_wait_s))
         self._gemini_wait_poll_s = max(0.05, float(gemini_wait_poll_s))
         self._gemini_stall_timeout_s = max(0.5, float(gemini_stall_timeout_s))
+        self._gemini_reply_settle_s = max(0.0, float(gemini_reply_settle_s))
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
@@ -1220,6 +1240,8 @@ class DevAssistantController:
         last_gemini_frame_hash = ""
         last_raw_text_hash = ""
         no_task_polls = 0
+        awaiting_gemini_reply = False
+        last_sent_snippet = ""
 
         class _AbortFlag:
             def __init__(self, stop_ev: threading.Event, pause_ev: threading.Event):
@@ -1247,9 +1269,14 @@ class DevAssistantController:
                     self._save_state()
 
                 # Wait until Gemini returns a new non-duplicate [[VISION_TASK]] block
+                if awaiting_gemini_reply and self._gemini_reply_settle_s > 0:
+                    self._emit_status("watching_gemini", "Waiting for Gemini reply")
+                    self._stop_event.wait(self._gemini_reply_settle_s)
                 task: Optional[dict[str, Any]] = None
                 wait_start = time.monotonic()
                 poll_n = 0
+                max_no_task_polls = 3 if awaiting_gemini_reply else 2
+                max_wait_s = min(self._gemini_stall_timeout_s, 120.0) if awaiting_gemini_reply else self._gemini_stall_timeout_s
                 while not self._stop_event.is_set():
                     if self._pause_event.is_set():
                         with self._lock:
@@ -1269,7 +1296,6 @@ class DevAssistantController:
                                 abort_event=abort_flag,
                             )
                         except TypeError:
-                            # Backwards-compatible fallback for minimal test stubs
                             res = self._read_gemini_fn(
                                 source="gemini",
                                 restore_clipboard=True,
@@ -1277,6 +1303,7 @@ class DevAssistantController:
                             )
                         elapsed_wait = int(time.monotonic() - wait_start)
                         is_unchanged = bool(res.get("unchanged"))
+                        self._emit_status("watching_gemini", f"Waiting reply ({elapsed_wait}s)")
                         print(
                             f"[DEV_ASSISTANT] Waiting for Gemini reply "
                             f"(poll {poll_n}, elapsed {elapsed_wait}s, unchanged={is_unchanged})"
@@ -1300,22 +1327,40 @@ class DevAssistantController:
                                 if parsed["hash"] != last_hash:
                                     no_task_polls = 0
                                     last_raw_text_hash = ""
+                                    awaiting_gemini_reply = False
                                     task = parsed
                                     break
                             else:
+                                # When waiting for a post-report reply, ignore echoed report or partial streaming marker
+                                is_streaming = "[[VISION_TASK]]" in raw_txt and "[[/VISION_TASK]]" not in raw_txt
+                                is_echo = bool(
+                                    awaiting_gemini_reply
+                                    and (
+                                        "STATUS: DONE" in raw_txt.upper()
+                                        or (last_sent_snippet and last_sent_snippet in raw_txt)
+                                    )
+                                )
+                                if is_streaming or is_echo:
+                                    print(
+                                        f"[DEV_ASSISTANT] Ignoring {'streaming partial' if is_streaming else 'echoed report'} "
+                                        f"while waiting for Gemini reply (elapsed {elapsed_wait}s)."
+                                    )
+                                    self._stop_event.wait(self._gemini_wait_poll_s)
+                                    continue
+
                                 raw_hash = hashlib.sha256(raw_txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
-                                repeated = bool(raw_hash and raw_hash == last_raw_text_hash)
+                                repeated = bool(not awaiting_gemini_reply and raw_hash and raw_hash == last_raw_text_hash)
                                 last_raw_text_hash = raw_hash
                                 no_task_polls += 1
                                 print(
                                     f"[DEV_ASSISTANT] No [[VISION_TASK]] block found in Gemini "
-                                    f"(poll {no_task_polls}/2) — skipping."
+                                    f"(poll {no_task_polls}/{max_no_task_polls}) — skipping."
                                 )
-                                if no_task_polls >= 2 or repeated:
+                                if no_task_polls >= max_no_task_polls or repeated:
                                     with self._lock:
                                         self._state["status"] = "paused"
                                         self._save_state()
-                                    self._emit_status("paused", "No [[VISION_TASK]] block")
+                                    self._emit_status("paused", "Paused: No [[VISION_TASK]] in Gemini")
                                     self._notify(
                                         player,
                                         "Paused: Gemini's latest message has no [[VISION_TASK]] task block. "
@@ -1324,7 +1369,7 @@ class DevAssistantController:
                                         level="warning",
                                     )
                                     return
-                    if (time.monotonic() - wait_start) >= self._gemini_stall_timeout_s:
+                    if (time.monotonic() - wait_start) >= max_wait_s:
                         with self._lock:
                             self._state["status"] = "paused"
                             self._save_state()
@@ -1377,6 +1422,18 @@ class DevAssistantController:
 
                 if t_type == "COMMAND":
                     cmd = task.get("body", "").strip()
+                    if not cmd:
+                        with self._lock:
+                            self._state["status"] = "paused"
+                            self._save_state()
+                        self._emit_status("paused", "Empty task body")
+                        self._notify(
+                            player,
+                            "Paused: Empty task body in Gemini's [[VISION_TASK]] block.",
+                            speak=True,
+                            level="warning",
+                        )
+                        return
                     target_root = task.get("root_dir") or root_dir
                     self._emit_status("running", cmd[:32])
                     res = self._command_runner(target_root, cmd)
@@ -1397,10 +1454,25 @@ class DevAssistantController:
                     self._persist_terminal_output(target_root, formatted)
                     self._send_gemini_fn(formatted, auto_submit=True, source="gemini", player=player)
                     last_gemini_frame_hash = ""
+                    awaiting_gemini_reply = True
+                    last_sent_snippet = formatted[:60]
                     self._notify(player, f"Ran command silently and sent result back to Gemini.", speak=False)
                     continue
 
                 if t_type == "PROMPT":
+                    body_txt = task.get("body", "").strip()
+                    if not body_txt:
+                        with self._lock:
+                            self._state["status"] = "paused"
+                            self._save_state()
+                        self._emit_status("paused", "Empty task body")
+                        self._notify(
+                            player,
+                            "Paused: Empty task body in Gemini's [[VISION_TASK]] block.",
+                            speak=True,
+                            level="warning",
+                        )
+                        return
                     target_root = task.get("root_dir") or root_dir
                     phase_num = int(task["phase"]) if str(task.get("phase", "")).isdigit() else cycles
                     phase_obj = {
@@ -1480,6 +1552,8 @@ class DevAssistantController:
                         )
                         return
                     last_gemini_frame_hash = ""
+                    awaiting_gemini_reply = True
+                    last_sent_snippet = reply[:60]
                     self._notify(player, f"Sent Phase {phase_num} report back to Gemini.", speak=False)
 
             with self._lock:
@@ -1669,6 +1743,21 @@ class DevAssistantController:
         if act in ("start_bridge", "start", "resume"):
             if self._worker is not None and self._worker.is_alive():
                 return "Dev Assistant worker is already running."
+
+            if act == "resume" and self._state.get("mode") == "gui_bridge":
+                self._pause_event.clear()
+                with self._lock:
+                    self._state["status"] = "watching_gemini"
+                    self._save_state()
+                self._emit_status("watching_gemini", "Resumed bridge")
+                self._worker = threading.Thread(
+                    target=self._run_gui_bridge_loop,
+                    args=(player,),
+                    daemon=True,
+                    name="vision-dev-bridge",
+                )
+                self._worker.start()
+                return "Resumed Dev Assistant GUI bridge — checking Gemini for the next task."
 
             use_bridge = act == "start_bridge" or (mode or "").strip().lower() == "gui_bridge"
             if use_bridge:
