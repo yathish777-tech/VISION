@@ -73,6 +73,7 @@ from actions.app_volume        import list_audio_apps, mute_app, set_app_volume
 from actions.doc_reader        import read_document
 from actions.dev_relay         import relay_to_vscode
 from actions.sign_off          import run_sign_off
+from core.dev_assistant        import dev_assistant
 from gui.telemetry_panels      import format_storage_summary
 from actions.youtube_video     import youtube_video
 from actions.desktop           import desktop_control
@@ -646,6 +647,31 @@ TOOL_DECLARATIONS = [
                 }
             },
             "required": []
+        }
+    },
+    {
+        "name": "dev_assistant",
+        "description": (
+            "Free Hybrid Dev Assistant that plans a project into phases via Gemini free tier (gemini-3.5-flash-lite), "
+            "dispatches each phase to VS Code Antigravity, watches for the completion report, runs safe verification "
+            "checks, reviews results, and advances/retries automatically. "
+            "Triggers in English & Tamil/Tanglish: 'start dev assistant in D:\\MyApp with this idea...', "
+            "'dev assistant status', 'pause dev assistant', 'resume dev assistant', 'stop dev assistant', "
+            "'run tests in D:\\MyApp', 'D:\\MyApp-la dev assistant start pannu', 'dev assistant status enna', "
+            "'dev assistant pause pannu', 'resume pannu'. "
+            "WAIT for the tool return value before claiming any phase completed, command ran, or limit changed."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action":     {"type": "STRING",  "description": "plan | start | resume | pause | stop | status | run_command | approve_command | skip_phase | dry_run"},
+                "idea":       {"type": "STRING",  "description": "Project idea or specification (used for plan/start)"},
+                "root_dir":   {"type": "STRING",  "description": "Absolute project working directory"},
+                "num_phases": {"type": "INTEGER", "description": "Number of phases (1..10, default: 5)"},
+                "command":    {"type": "STRING",  "description": "Command for run_command inside root_dir"},
+                "auto_start": {"type": "BOOLEAN", "description": "If true on action='plan', launch worker immediately (default: false)"}
+            },
+            "required": ["action"]
         }
     },
     {
@@ -2104,6 +2130,27 @@ class VISIONLive:
                         f"for your manual Enter, and closing {assistant_name}."
                     )
 
+            elif name == "dev_assistant":
+                act = str(args.get("action", "status") or "status").strip().lower()
+                idea = str(args.get("idea", "") or "")
+                root_dir = str(args.get("root_dir", "") or "")
+                num_phases_raw = args.get("num_phases")
+                num_phases = int(num_phases_raw) if num_phases_raw is not None and str(num_phases_raw).isdigit() else 5
+                command = str(args.get("command", "") or "")
+                auto_start = bool(args.get("auto_start", False))
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: dev_assistant.dispatch(
+                        act,
+                        idea=idea,
+                        root_dir=root_dir,
+                        num_phases=num_phases,
+                        command=command,
+                        auto_start=auto_start,
+                        player=self.ui,
+                    ),
+                )
+
             elif name == "shutdown_VISION":
                 self.ui.write_log("SYS: Shutdown requested.")
                 async def _do_shutdown():
@@ -2942,6 +2989,7 @@ def main(argv: list[str] | None = None):
                 VISION._ambient.stop()
                 VISION._clipboard_watcher.stop()
                 VISION._task_watcher.stop()
+                dev_assistant.stop()
                 try:
                     import plugins.whatsapp_monitor as _wm
 

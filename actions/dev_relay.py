@@ -532,6 +532,34 @@ def _norm_to_screen(rect: tuple[int, int, int, int], nx: int, ny: int) -> tuple[
     return (sx, sy)
 
 
+def _click_screen_point_in_rect(
+    norm_x: int,
+    norm_y: int,
+    win_rect: tuple[int, int, int, int],
+    capture_size: Optional[tuple[int, int]] = None,
+    hover_s: float = 0.15,
+    click_fn: Optional[Callable[[int, int, float], tuple[int, int]]] = None,
+) -> tuple[int, int]:
+    """Map normalized (0..1000) coordinates into `win_rect` DPI space and click.
+
+    If `capture_size` is provided, logs any mismatch against `win_rect` dimensions
+    while always mapping into the active `GetWindowRect` / `GetSystemMetrics` space
+    so Win32 `SetCursorPos` lands accurately even after DPI-awareness shifts.
+    """
+    rw = max(1, win_rect[2] - win_rect[0])
+    rh = max(1, win_rect[3] - win_rect[1])
+    if capture_size is not None and len(capture_size) == 2:
+        cw, ch = int(capture_size[0] or 0), int(capture_size[1] or 0)
+        if cw > 0 and ch > 0 and (abs(cw - rw) > 4 or abs(ch - rh) > 4):
+            print(
+                f"[DEV_RELAY] DPI size mismatch: capture_size=({cw}, {ch}) "
+                f"vs win_rect_size=({rw}, {rh}); mapping via win_rect"
+            )
+    sx, sy = _norm_to_screen(win_rect, int(norm_x), int(norm_y))
+    do_click = click_fn or _win32_hover_and_click
+    return do_click(sx, sy, hover_s)
+
+
 def _refine_copy_icon_in_crop(
     image_bytes: bytes,
     nx: int,
@@ -728,9 +756,8 @@ def _focus_antigravity_input(vscode_hwnd: int, player: Any = None) -> bool:
             "Locate the center of the Antigravity chat input box labeled 'Ask anything, @ to mention, / for actions' inside this VS Code window.",
         )
         if coords is not None:
-            sx, sy = _norm_to_screen(rect, coords[0], coords[1])
+            sx, sy = _click_screen_point_in_rect(coords[0], coords[1], rect, hover_s=0.12)
             _log(player, f"[DEV_RELAY] Vision Antigravity input click win_rect={rect} -> ({sx}, {sy})")
-            _win32_hover_and_click(sx, sy, hover_s=0.12)
             time.sleep(0.2)
             return True
     except Exception as exc:
@@ -749,6 +776,103 @@ def _focus_vscode_terminal(hotkey_fn: Callable[..., Any], paste_fn: Callable[[st
     time.sleep(0.15)
     enter_fn()
     time.sleep(0.3)
+
+
+_LIMIT_HIT_PHRASES: tuple[str, ...] = (
+    "limit reached",
+    "quota exceeded",
+    "weekly limit",
+    "rate limit exceeded",
+    "try again in",
+)
+_LIMIT_WARN_PHRASES: tuple[str, ...] = (
+    "approaching limit",
+    "messages remaining",
+    "almost reached your limit",
+    "usage limit",
+)
+
+
+def check_antigravity_limit_banner(vscode_hwnd: int = 0) -> dict[str, str]:
+    """Best-effort UIA scan of VS Code for Antigravity quota/limit banners."""
+    hwnd = int(vscode_hwnd or 0) or int(find_existing_app_hwnd("vscode") or 0)
+    if not hwnd:
+        return {"status": "ok", "detail": "VS Code window not found."}
+    try:
+        import uiautomation as auto  # type: ignore
+
+        win = auto.ControlFromHandle(hwnd)
+        if win is None:
+            return {"status": "ok", "detail": ""}
+        for ctrl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=14):
+            nm = (getattr(ctrl, "Name", "") or "").strip()
+            if not nm or len(nm) > 220:
+                continue
+            low = nm.lower()
+            for phrase in _LIMIT_HIT_PHRASES:
+                if phrase in low:
+                    return {"status": "limit_hit", "detail": nm}
+            for phrase in _LIMIT_WARN_PHRASES:
+                if phrase in low:
+                    return {"status": "warning", "detail": nm}
+    except Exception:
+        pass
+    return {"status": "ok", "detail": ""}
+
+
+def submit_prompt_to_antigravity(
+    prompt_text: str,
+    auto_submit: bool = True,
+    player: Any = None,
+) -> dict[str, Any]:
+    """Focus VS Code Antigravity chat input, paste `prompt_text`, and optionally submit."""
+    cleaned = clean_relay_text(prompt_text, target="antigravity")
+    if not cleaned:
+        return {"ok": False, "message": "Empty prompt — nothing pasted.", "submitted": False}
+
+    vscode_hwnd = find_existing_app_hwnd("vscode")
+    if not vscode_hwnd:
+        msg = "VS Code is not running — open VS Code with Antigravity first."
+        _toast(player, msg)
+        return {"ok": False, "message": msg, "submitted": False}
+
+    focus_existing_app_window("vscode")
+    time.sleep(0.25)
+
+    if not _focus_antigravity_input(int(vscode_hwnd), player=player):
+        msg = "Could not focus the Antigravity chat input inside VS Code."
+        _toast(player, msg)
+        return {"ok": False, "message": msg, "submitted": False}
+
+    prev_clip = _read_clipboard_text_safe() or ""
+    _write_clipboard_text(cleaned)
+    time.sleep(0.1)
+
+    try:
+        import pyautogui
+
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(0.25)
+        submitted = False
+        if auto_submit:
+            pyautogui.press("enter")
+            time.sleep(0.15)
+            submitted = True
+        msg = (
+            f"Submitted prompt ({len(cleaned)} chars) to VS Code Antigravity."
+            if submitted
+            else f"Pasted prompt ({len(cleaned)} chars) into VS Code Antigravity (not submitted)."
+        )
+        _log(player, f"[DEV_RELAY] {msg}")
+        _toast(player, msg)
+        return {"ok": True, "message": msg, "submitted": submitted}
+    except Exception as exc:
+        if prev_clip:
+            _write_clipboard_text(prev_clip)
+        msg = f"Failed to paste prompt into Antigravity: {exc}"
+        _log(player, f"[DEV_RELAY] {msg}")
+        _toast(player, msg)
+        return {"ok": False, "message": msg, "submitted": False}
 
 
 def relay_to_vscode(

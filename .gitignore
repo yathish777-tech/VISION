@@ -16,6 +16,7 @@ env/
 memory/*.json
 *.log
 screenshots/
+.vision_relay/
 
 # ── Editor / OS ──────────────────────────────────────────────────────────
 .vscode/

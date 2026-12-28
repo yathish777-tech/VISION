@@ -30,6 +30,9 @@ sign_off: Full sign-off routine (close open user apps/tabs gracefully, turn off 
   - Use `dry_run=true` for preview requests ("preview sign off", "dry run sign off", "what would sign off close").
   - Do NOT trigger on casual "bye", "good night", or "see you".
   - NEVER claim the PC has already shut down — clearly state the Shut Down Windows dialog awaits manual Enter.
+dev_assistant: Free Hybrid Dev Assistant (plan -> VS Code Antigravity -> report watcher -> safe checks -> review loop).
+  - Triggers in English & Tamil/Tanglish: "start dev assistant in D:\MyApp with this idea...", "dev assistant status", "pause dev assistant", "resume dev assistant", "stop dev assistant", "run tests in D:\MyApp", "D:\MyApp-la dev assistant start pannu", "dev assistant status enna", "dev assistant pause pannu", "resume pannu".
+  - Wait for the tool return value before claiming any phase completed, command ran, or usage limit changed.
 send_message (WhatsApp / messaging):
   - NEVER pass spoken command wrappers ("kita sola sonna", "kitta solla sonna", "ku message pannu", "ku sollu", "tell X that", "send to X saying", "avan kita sollu") inside `message_text`.
   - Translate/clean the message body into concise English unless the user explicitly asks to send it in Tamil.
