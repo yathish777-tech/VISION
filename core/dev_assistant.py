@@ -1,28 +1,17 @@
 """
-Free Hybrid Dev Assistant for VISION.
+Free Hybrid & Autonomous GUI Bridge Dev Assistant for VISION.
 
-Workflow:
-1. Planner (free-tier Gemini API `gemini-3.5-flash-lite`) splits a project idea
-   into structured JSON phases (1..10, default 5) and saves a checkpoint to
-   `memory/dev_assistant_state.json`.
-2. Executor (VS Code Antigravity GUI via `actions/dev_relay.py`) submits each
-   phase prompt with a mandatory report contract targeting
-   `<root_dir>/.vision_relay/phase_<N>_report.md`.
-3. Completion Watcher polls the report file for stability (~3.0s) and checks
-   best-effort WinRT `UserNotificationListener` toasts for Antigravity finish
-   alerts.
-4. Safe Check Runner executes verification commands inside validated
-   `cwd=root_dir` with `CREATE_NO_WINDOW`, timeouts, and destructive-command
-   gating.
-5. Reviewer (free-tier Gemini API `gemini-3.5-flash-lite`) inspects the
-   redacted report + check output and returns `PASS | FIX_RETRY | BLOCKED | ALL_DONE`.
-6. Automatically advances on `PASS`, retries up to `max_retries=2` on
-   `FIX_RETRY`, pauses cleanly on `BLOCKED` / quota warning / quota hit /
-   destructive command approval, and notifies the user at every single step.
+Supports two modes:
+- `hybrid` (default): Gemini free-tier Planner/Reviewer (`gemini-3.5-flash-lite`)
+  + VS Code Antigravity Executor (`actions/dev_relay.py`).
+- `gui_bridge`: Open Gemini Chat <-> VS Code Antigravity <-> Silent Terminal
+  autonomous loop using structured `[[VISION_TASK]] ... [[/VISION_TASK]]` blocks
+  with PoliteFocusContext multitasking safety.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,8 +24,12 @@ import time
 from typing import Any, Callable, Optional
 
 from actions.dev_relay import (
+    capture_gemini_busy_or_done,
+    capture_vscode_terminal_output,
     check_antigravity_limit_banner,
     is_destructive_command,
+    read_latest_gemini_response,
+    send_message_to_gemini,
     submit_prompt_to_antigravity,
 )
 from memory.config_manager import get_assistant_name, get_gemini_key, get_owner_name
@@ -47,13 +40,16 @@ DEFAULT_NUM_PHASES = 5
 MIN_PHASES = 1
 MAX_PHASES = 10
 DEFAULT_MAX_RETRIES = 2
+DEFAULT_MAX_CYCLES = 12
 DEFAULT_REPORT_MAX_CHARS = 12000
 DEFAULT_DAILY_REQUEST_CAP = 100
 DEFAULT_WARN_RATIO = 0.80
 DEFAULT_RPM_CAP = 10
 DEFAULT_POLL_INTERVAL_S = 2.0
 DEFAULT_STALL_TIMEOUT_S = 900.0
-DEFAULT_TOAST_FLUSH_WAIT_S = 8.0
+DEFAULT_TOAST_FLUSH_WAIT_S = 20.0
+DEFAULT_GEMINI_WAIT_POLL_S = 3.5
+DEFAULT_GEMINI_STALL_TIMEOUT_S = 180.0
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 _DEFAULT_STATE_PATH = _BASE_DIR / "memory" / "dev_assistant_state.json"
@@ -61,7 +57,14 @@ _CONFIG_KEYS_PATH = _BASE_DIR / "config" / "api_keys.json"
 
 _FENCE_JSON_RE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
 _STATUS_LINE_RE = re.compile(r"^\s*STATUS\s*:\s*(DONE|BLOCKED|NEEDS_USER)\b", re.IGNORECASE | re.MULTILINE)
-_RETRY_AFTER_RE = re.compile(r"(?:retry(?:\s+in|\s+after)?|try again in)\s+([0-9]+(?:\.[0-9]+)?\s*(?:s|sec|seconds|m|min|minutes|h|hr|hours))", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(
+    r"(?:retry(?:\s+in|\s+after)?|try again in)\s+([0-9]+(?:\.[0-9]+)?\s*(?:s|sec|seconds|m|min|minutes|h|hr|hours))",
+    re.IGNORECASE,
+)
+_VISION_TASK_RE = re.compile(
+    r"\[\[VISION_TASK\]\]\s*(.*?)\s*\[\[/VISION_TASK\]\]",
+    re.DOTALL | re.IGNORECASE,
+)
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_GEMINI_KEY]"),
@@ -69,7 +72,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bghp_[0-9A-Za-z]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_TOKEN]"),
     (
-        re.compile(r"(?i)\b(API_KEY|GEMINI_API_KEY|PASSWORD|PASSWD|SECRET|ACCESS_TOKEN|AUTH_TOKEN|TOKEN)\s*([:=])\s*['\"]?[^\s'\"]{6,}['\"]?"),
+        re.compile(
+            r"(?i)\b(API_KEY|GEMINI_API_KEY|PASSWORD|PASSWD|SECRET|ACCESS_TOKEN|AUTH_TOKEN|TOKEN)\s*([:=])\s*['\"]?[^\s'\"]{6,}['\"]?"
+        ),
         r"\1\2[REDACTED]",
     ),
 )
@@ -131,6 +136,75 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
 def _extract_retry_hint(exc: BaseException) -> str:
     m = _RETRY_AFTER_RE.search(str(exc or ""))
     return m.group(1) if m else ""
+
+
+def parse_vision_task_block(text: str) -> Optional[dict[str, Any]]:
+    """Parse a structured `[[VISION_TASK]] ... [[/VISION_TASK]]` block.
+
+    Returns a dict with `type`, `root_dir`, `phase`, `title`, `summary`, `reason`,
+    `body`, and `hash`, or `None` when no valid block exists.
+    """
+    norm = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    m = _VISION_TASK_RE.search(norm)
+    if not m:
+        return None
+
+    inner = m.group(1).strip()
+    if not inner:
+        return None
+
+    if "\n---\n" in inner:
+        header_raw, body_raw = inner.split("\n---\n", 1)
+    elif "\n---" in inner and inner.rstrip().endswith("---"):
+        header_raw, body_raw = inner.split("\n---", 1)
+    else:
+        header_raw, body_raw = inner, ""
+
+    meta: dict[str, str] = {}
+    for line in header_raw.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        meta[k.strip().upper()] = v.strip()
+
+    task_type = meta.get("TYPE", "").upper()
+    if task_type not in ("PROMPT", "COMMAND", "DONE", "NEED_USER"):
+        return None
+
+    body = body_raw.strip()
+    digest = hashlib.sha256(inner.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return {
+        "type": task_type,
+        "root_dir": meta.get("ROOT_DIR", "").strip().strip('"').strip("'"),
+        "phase": meta.get("PHASE", "").strip(),
+        "title": meta.get("TITLE", "").strip(),
+        "summary": meta.get("SUMMARY", "").strip(),
+        "reason": meta.get("REASON", "").strip(),
+        "body": body,
+        "hash": digest,
+    }
+
+
+def format_command_result(result: dict[str, Any], max_chars: int = DEFAULT_REPORT_MAX_CHARS) -> str:
+    """Format and redact a command execution result for Gemini or logs."""
+    cmd = redact_sensitive_text(str(result.get("command", "") or ""))
+    exit_code = result.get("exit_code")
+    ok = bool(result.get("ok"))
+    stdout = redact_sensitive_text(str(result.get("stdout", "") or ""))
+    stderr = redact_sensitive_text(str(result.get("stderr", "") or ""))
+    parts = [
+        f"COMMAND: {cmd}" if cmd else "COMMAND: (captured terminal)",
+        f"OK: {ok}",
+        f"EXIT_CODE: {exit_code}",
+    ]
+    if stdout.strip():
+        parts.append("STDOUT:\n" + stdout.strip())
+    if stderr.strip():
+        parts.append("STDERR:\n" + stderr.strip())
+    joined = "\n".join(parts)
+    if len(joined) > max_chars:
+        return joined[:max_chars] + "\n...[truncated]"
+    return joined
 
 
 class QuotaExceededError(RuntimeError):
@@ -357,6 +431,7 @@ def run_command_in_root(
             "ok": proc.returncode == 0,
             "blocked": False,
             "exit_code": int(proc.returncode),
+            "command": cmd,
             "stdout": redact_sensitive_text((proc.stdout or "")[-4000:]),
             "stderr": redact_sensitive_text((proc.stderr or "")[-4000:]),
         }
@@ -365,6 +440,7 @@ def run_command_in_root(
             "ok": False,
             "blocked": False,
             "exit_code": None,
+            "command": cmd,
             "stdout": "",
             "stderr": f"Command timed out after {timeout_s}s.",
         }
@@ -373,48 +449,16 @@ def run_command_in_root(
             "ok": False,
             "blocked": False,
             "exit_code": None,
+            "command": cmd,
             "stdout": "",
             "stderr": redact_sensitive_text(str(exc)),
         }
 
 
-def open_vscode_terminal_at_root(root_dir: str, command: str = "") -> str:
-    """Safely focus VS Code terminal and paste `Set-Location` (+ optional non-destructive command)."""
-    root = str(root_dir or "").strip().strip('"').strip("'")
-    if not root or not os.path.isdir(root):
-        return f"Invalid root_dir: {root!r}"
-    safe_root = root.replace("'", "''")
-    lines = [f"Set-Location -LiteralPath '{safe_root}'"]
-    cmd = str(command or "").strip()
-    if cmd:
-        if is_destructive_command(cmd) or _is_sensitive_file_command(cmd):
-            return "Blocked destructive/sensitive command — not pasted into terminal."
-        lines.append(cmd)
-    payload = "; ".join(lines)
-    try:
-        from actions.clipboard_transform import _write_clipboard_text
-        from actions.dev_relay import _focus_vscode_terminal
-        from actions.open_app import focus_existing_app_window
-        import pyautogui
-
-        focus_existing_app_window("vscode")
-        time.sleep(0.2)
-        _focus_vscode_terminal(
-            pyautogui.hotkey,
-            lambda txt: (_write_clipboard_text(txt), pyautogui.hotkey("ctrl", "v")),
-            lambda: pyautogui.press("enter"),
-        )
-        _write_clipboard_text(payload)
-        pyautogui.hotkey("ctrl", "v")
-        return f"Pasted command for {root} into VS Code terminal (not executed)."
-    except Exception as exc:
-        return f"Could not open VS Code terminal at {root}: {exc}"
-
-
-def _check_antigravity_toast_finished() -> bool:
-    """Best-effort WinRT toast check for Antigravity 'Agent finished' notifications."""
+def _list_antigravity_toasts() -> list[dict[str, Any]]:
+    """Best-effort WinRT `UserNotificationListener` snapshot of Antigravity/VS Code toasts."""
     if sys.platform != "win32":
-        return False
+        return []
     try:
         import asyncio
         from winsdk.windows.ui.notifications import NotificationKinds  # type: ignore
@@ -423,15 +467,18 @@ def _check_antigravity_toast_finished() -> bool:
             UserNotificationListenerAccessStatus,
         )
 
-        async def _probe() -> bool:
+        async def _probe() -> list[dict[str, Any]]:
             listener = UserNotificationListener.current
             access = await listener.request_access_async()
             if access != UserNotificationListenerAccessStatus.ALLOWED:
-                return False
+                return []
+            out: list[dict[str, Any]] = []
             notifs = await listener.get_notifications_async(NotificationKinds.TOAST)
             for n in notifs or []:
                 app_info = getattr(n, "app_info", None)
-                disp = str(getattr(getattr(app_info, "display_info", None), "display_name", "") or "").lower()
+                disp = str(
+                    getattr(getattr(app_info, "display_info", None), "display_name", "") or ""
+                ).lower()
                 if "antigravity" not in disp and "code" not in disp:
                     continue
                 visual = getattr(getattr(n, "notification", None), "visual", None)
@@ -440,14 +487,19 @@ def _check_antigravity_toast_finished() -> bool:
                 binding = visual.get_binding("ToastGeneric")
                 if binding is None:
                     continue
-                texts = " ".join(str(t.text or "") for t in binding.get_text_elements()).lower()
-                if "agent finished" in texts or "task completed" in texts:
-                    return True
-            return False
+                texts = " ".join(str(t.text or "") for t in binding.get_text_elements()).strip()
+                nid = int(getattr(n, "id", 0) or 0)
+                out.append({"id": nid, "app": disp, "text": texts})
+            return out
 
-        return bool(asyncio.run(_probe()))
+        return asyncio.run(_probe())
     except Exception:
-        return False
+        return []
+
+
+def snapshot_toast_ids() -> set[tuple[int, str]]:
+    """Snapshot existing Antigravity/VS Code toast signatures before dispatching a prompt."""
+    return {(int(t.get("id", 0)), str(t.get("text", ""))) for t in _list_antigravity_toasts()}
 
 
 def _default_gemini_call(prompt: str, api_key: str) -> str:
@@ -459,7 +511,7 @@ def _default_gemini_call(prompt: str, api_key: str) -> str:
 
 
 class DevAssistantController:
-    """Thread-safe controller for the Free Hybrid Dev Assistant."""
+    """Thread-safe controller for Hybrid & Autonomous GUI Bridge Dev Assistant."""
 
     def __init__(
         self,
@@ -467,13 +519,20 @@ class DevAssistantController:
         *,
         gemini_fn: Optional[Callable[[str, str], str]] = None,
         submit_fn: Optional[Callable[..., dict[str, Any]]] = None,
-        toast_check_fn: Optional[Callable[[], bool]] = None,
+        toast_list_fn: Optional[Callable[[], list[dict[str, Any]]]] = None,
         banner_check_fn: Optional[Callable[[], dict[str, str]]] = None,
         command_runner: Optional[Callable[..., dict[str, Any]]] = None,
         api_key_fn: Optional[Callable[[], str]] = None,
+        read_gemini_fn: Optional[Callable[..., dict[str, Any]]] = None,
+        send_gemini_fn: Optional[Callable[..., dict[str, Any]]] = None,
+        gemini_busy_fn: Optional[Callable[..., dict[str, Any]]] = None,
+        terminal_capture_fn: Optional[Callable[..., str]] = None,
+        status_callback: Optional[Callable[[str, str, int], None]] = None,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
         stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
         toast_flush_wait_s: float = DEFAULT_TOAST_FLUSH_WAIT_S,
+        gemini_wait_poll_s: float = DEFAULT_GEMINI_WAIT_POLL_S,
+        gemini_stall_timeout_s: float = DEFAULT_GEMINI_STALL_TIMEOUT_S,
         daily_request_cap: int = DEFAULT_DAILY_REQUEST_CAP,
         warn_ratio: float = DEFAULT_WARN_RATIO,
         rpm_cap: int = DEFAULT_RPM_CAP,
@@ -482,18 +541,27 @@ class DevAssistantController:
         self._state_path = Path(state_path) if state_path else _DEFAULT_STATE_PATH
         self._gemini_fn = gemini_fn or _default_gemini_call
         self._submit_fn = submit_fn or submit_prompt_to_antigravity
-        self._toast_check_fn = toast_check_fn or _check_antigravity_toast_finished
+        self._toast_list_fn = toast_list_fn or _list_antigravity_toasts
         self._banner_check_fn = banner_check_fn or check_antigravity_limit_banner
         self._command_runner = command_runner or run_command_in_root
         self._api_key_fn = api_key_fn or _get_api_key
+        self._read_gemini_fn = read_gemini_fn or read_latest_gemini_response
+        self._send_gemini_fn = send_gemini_fn or send_message_to_gemini
+        self._gemini_busy_fn = gemini_busy_fn or capture_gemini_busy_or_done
+        self._terminal_capture_fn = terminal_capture_fn or capture_vscode_terminal_output
+        self._status_callback = status_callback
+
         self._poll_interval_s = max(0.05, float(poll_interval_s))
         self._stall_timeout_s = max(1.0, float(stall_timeout_s))
         self._toast_flush_wait_s = max(0.0, float(toast_flush_wait_s))
+        self._gemini_wait_poll_s = max(0.05, float(gemini_wait_poll_s))
+        self._gemini_stall_timeout_s = max(0.5, float(gemini_stall_timeout_s))
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._player: Any = None
+        self._phase_started_m: Optional[float] = None
 
         self._state = self._load_state()
         self.quota = QuotaTracker(
@@ -504,8 +572,28 @@ class DevAssistantController:
         )
         self._state["quota"] = self.quota.to_dict()
 
+    def set_player(self, player: Any) -> None:
+        self._player = player
+
+    def set_status_callback(self, cb: Optional[Callable[[str, str, int], None]]) -> None:
+        self._status_callback = cb
+
+    def _emit_status(self, state: str, detail: str = "", elapsed_s: Optional[int] = None) -> None:
+        if elapsed_s is None:
+            if self._phase_started_m is not None:
+                elapsed_s = max(0, int(time.monotonic() - self._phase_started_m))
+            else:
+                elapsed_s = 0
+        cb = self._status_callback
+        if callable(cb):
+            try:
+                cb(str(state), str(detail), int(elapsed_s))
+            except Exception:
+                pass
+
     def _empty_state(self) -> dict[str, Any]:
         return {
+            "mode": "hybrid",
             "project_name": "",
             "root_dir": "",
             "idea": "",
@@ -514,8 +602,11 @@ class DevAssistantController:
             "total_phases": 0,
             "retry_count": 0,
             "max_retries": DEFAULT_MAX_RETRIES,
+            "max_cycles": DEFAULT_MAX_CYCLES,
             "phases": [],
             "pending_command": "",
+            "last_command_result": "",
+            "last_seen_task_hash": "",
             "last_event": "Idle.",
             "updated_at": _now_iso(),
             "quota": {},
@@ -551,6 +642,19 @@ class DevAssistantController:
                     os.unlink(tmp_name)
                 except Exception:
                     pass
+
+    def _persist_terminal_output(self, root_dir: str, formatted: str) -> None:
+        safe = redact_sensitive_text(formatted)
+        with self._lock:
+            self._state["last_command_result"] = safe
+            self._save_state()
+        if root_dir and os.path.isdir(root_dir):
+            try:
+                out_path = Path(root_dir) / ".vision_relay" / "last_terminal_output.md"
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(safe, encoding="utf-8")
+            except Exception:
+                pass
 
     def _append_session_log(self, message: str) -> None:
         root = str(self._state.get("root_dir", "") or "").strip()
@@ -619,11 +723,13 @@ class DevAssistantController:
 
         status, msg = self.quota.check_before_call()
         if status == "warning":
+            self._emit_status("limit_warn", msg)
             self._notify(player, f"LIMIT_WARNING: {msg}", speak=True, level="warning")
         elif status == "limit_hit":
             with self._lock:
                 self._state["status"] = "paused_limit"
                 self._save_state()
+            self._emit_status("quota_hit", msg)
             self._notify(
                 player,
                 f"LIMIT_HIT: {msg} Progress saved at checkpoint.",
@@ -647,6 +753,7 @@ class DevAssistantController:
                 with self._lock:
                     self._state["status"] = "paused_limit"
                     self._save_state()
+                self._emit_status("quota_hit", detail)
                 self._notify(
                     player,
                     f"LIMIT_HIT: {detail} Checkpoint saved.",
@@ -657,7 +764,13 @@ class DevAssistantController:
                 raise QuotaExceededError(detail, retry_hint=hint) from exc
             raise
 
-    def plan_phases(self, idea: str, root_dir: str, num_phases: int = DEFAULT_NUM_PHASES, player: Any = None) -> dict[str, Any]:
+    def plan_phases(
+        self,
+        idea: str,
+        root_dir: str,
+        num_phases: int = DEFAULT_NUM_PHASES,
+        player: Any = None,
+    ) -> dict[str, Any]:
         root = str(root_dir or "").strip().strip('"').strip("'")
         if not root or not os.path.isdir(root):
             raise ValueError(f"Invalid root_dir: {root!r} does not exist or is not a directory.")
@@ -666,10 +779,11 @@ class DevAssistantController:
         if not clean_idea:
             raise ValueError("Project idea cannot be empty.")
 
+        self._emit_status("planning", f"Planning {n} phases")
         planner_prompt = (
             f"Break the following software project idea into EXACTLY {n} sequential implementation phases "
             f"for a VS Code coding agent working inside `{root}`.\n"
-            "Return STRICT JSON ONLY (no prose, no markdown fences if possible) matching:\n"
+            "Return STRICT JSON ONLY matching:\n"
             '{"project_name": "short name", "phases": [{"id": 1, "title": "short title", '
             '"prompt": "clear implementation instructions", "checks": ["safe verification command"]}]}\n\n'
             f"Project idea:\n{clean_idea}"
@@ -702,6 +816,7 @@ class DevAssistantController:
         with self._lock:
             self._state.update(
                 {
+                    "mode": "hybrid",
                     "project_name": str(parsed.get("project_name") or Path(root).name).strip(),
                     "root_dir": root,
                     "idea": clean_idea,
@@ -714,6 +829,7 @@ class DevAssistantController:
                 }
             )
             self._save_state()
+        self._emit_status("awaiting_approval", f"{len(phases)} phases ready")
         return self._state
 
     def review_phase_result(
@@ -745,15 +861,47 @@ class DevAssistantController:
             "next_note": str(parsed.get("next_note") or "").strip(),
         }
 
+    def _snapshot_toasts(self) -> set[tuple[int, str]]:
+        try:
+            items = self._toast_list_fn() or []
+            return {(int(t.get("id", 0)), str(t.get("text", ""))) for t in items}
+        except Exception:
+            return set()
+
+    def _find_new_antigravity_toast(
+        self, baseline: set[tuple[int, str]]
+    ) -> Optional[dict[str, Any]]:
+        try:
+            items = self._toast_list_fn() or []
+        except Exception:
+            return None
+        for t in items:
+            app = str(t.get("app", "") or "").lower()
+            text = str(t.get("text", "") or "")
+            low = text.lower()
+            if app and ("antigravity" not in app and "code" not in app):
+                continue
+            sig = (int(t.get("id", 0)), text)
+            if sig in baseline:
+                continue
+            if "agent finished" in low or "task completed" in low:
+                return t
+        return None
+
     def _wait_for_phase_report(
         self,
         report_path: Path,
         dispatched_at: float,
         player: Any,
+        *,
+        baseline_toasts: Optional[set[tuple[int, str]]] = None,
+        phase_label: str = "Phase",
     ) -> tuple[str, dict[str, Any]]:
-        """Wait for report file stability (~3.0s) or Antigravity toast / timeout."""
+        """Wait for report stability (primary or root fallback) or brand-new Antigravity toast."""
+        baseline = baseline_toasts if baseline_toasts is not None else set()
+        alt_report_path = report_path.parent.parent / report_path.name
         start_m = time.monotonic()
-        last_sig: Optional[tuple[int, float]] = None
+        last_sig: Optional[tuple[str, int, float]] = None
         stable_hits = 0
         toast_seen_at: Optional[float] = None
 
@@ -761,49 +909,73 @@ class DevAssistantController:
             if self._pause_event.is_set():
                 return ("paused", {"exists": False, "status": "UNKNOWN", "text": ""})
 
-            if report_path.is_file():
-                try:
-                    st = report_path.stat()
-                    if st.st_size > 0 and st.st_mtime >= (dispatched_at - 1.0):
-                        sig = (int(st.st_size), float(st.st_mtime))
-                        if sig == last_sig:
-                            stable_hits += 1
-                            if stable_hits >= 2:
-                                return ("ready", parse_phase_report(report_path))
-                        else:
-                            last_sig = sig
-                            stable_hits = 1
-                except Exception:
-                    pass
+            for candidate in (report_path, alt_report_path):
+                if candidate.is_file():
+                    try:
+                        st = candidate.stat()
+                        if st.st_size > 0 and st.st_mtime >= (dispatched_at - 1.0):
+                            sig = (str(candidate), int(st.st_size), float(st.st_mtime))
+                            if sig == last_sig:
+                                stable_hits += 1
+                                if stable_hits >= 2:
+                                    return ("ready", parse_phase_report(candidate))
+                            else:
+                                last_sig = sig
+                                stable_hits = 1
+                            break
+                    except Exception:
+                        pass
 
             if toast_seen_at is None:
-                try:
-                    if self._toast_check_fn():
-                        toast_seen_at = time.monotonic()
-                        self._notify(
-                            player,
-                            "Antigravity finish notification detected — waiting briefly for report file.",
-                            speak=False,
-                        )
-                except Exception:
-                    pass
+                matched = self._find_new_antigravity_toast(baseline)
+                if matched is not None:
+                    toast_seen_at = time.monotonic()
+                    print(
+                        f"[DEV_ASSISTANT] New Antigravity toast matched id={matched.get('id')} "
+                        f"text={str(matched.get('text', ''))[:80]!r} expecting={report_path}"
+                    )
+                    self._notify(
+                        player,
+                        "New Antigravity finish notification detected — waiting briefly for report file.",
+                        speak=False,
+                    )
             elif (time.monotonic() - toast_seen_at) >= self._toast_flush_wait_s:
                 banner = self._banner_check_fn() or {"status": "ok", "detail": ""}
                 if banner.get("status") in ("limit_hit", "warning"):
-                    return ("limit_hit", {"exists": False, "status": "BLOCKED", "text": banner.get("detail", "")})
-                return ("toast_no_report", {"exists": False, "status": "BLOCKED", "text": "Toast arrived without report file."})
+                    return (
+                        "limit_hit",
+                        {"exists": False, "status": "BLOCKED", "text": banner.get("detail", "")},
+                    )
+                return (
+                    "toast_no_report",
+                    {
+                        "exists": False,
+                        "status": "BLOCKED",
+                        "text": f"Stopped waiting — NOT retrying automatically. Check {report_path}.",
+                    },
+                )
 
             if (time.monotonic() - start_m) >= self._stall_timeout_s:
                 banner = self._banner_check_fn() or {"status": "ok", "detail": ""}
                 if banner.get("status") in ("limit_hit", "warning"):
-                    return ("limit_hit", {"exists": False, "status": "BLOCKED", "text": banner.get("detail", "")})
-                return ("timeout", {"exists": False, "status": "BLOCKED", "text": "Timed out waiting for Antigravity report."})
+                    return (
+                        "limit_hit",
+                        {"exists": False, "status": "BLOCKED", "text": banner.get("detail", "")},
+                    )
+                return (
+                    "timeout",
+                    {
+                        "exists": False,
+                        "status": "BLOCKED",
+                        "text": f"Timed out waiting for {phase_label} report at {report_path}.",
+                    },
+                )
 
             self._stop_event.wait(self._poll_interval_s)
 
         return ("stopped", {"exists": False, "status": "UNKNOWN", "text": ""})
 
-    def _run_loop(self, player: Any) -> None:
+    def _run_hybrid_loop(self, player: Any) -> None:
         self._stop_event.clear()
         self._pause_event.clear()
 
@@ -813,6 +985,7 @@ class DevAssistantController:
                     with self._lock:
                         self._state["status"] = "paused"
                         self._save_state()
+                    self._emit_status("paused", "Checkpoint saved")
                     self._notify(player, "Dev Assistant paused at checkpoint.", speak=True)
                     return
 
@@ -826,6 +999,7 @@ class DevAssistantController:
                     with self._lock:
                         self._state["status"] = "completed"
                         self._save_state()
+                    self._emit_status("completed", f"All {len(phases)} phases done")
                     self._notify(
                         player,
                         f"All {len(phases)} phases completed for {self._state.get('project_name') or root_dir}.",
@@ -846,11 +1020,14 @@ class DevAssistantController:
                     self._state["status"] = "running"
                     self._save_state()
 
+                self._phase_started_m = time.monotonic()
                 prompt_text = build_phase_prompt(root_dir, phase, len(phases), attempt=attempt, feedback=feedback)
                 report_path = Path(root_dir) / ".vision_relay" / f"phase_{phase_id}_report.md"
                 report_path.parent.mkdir(parents=True, exist_ok=True)
+                baseline_toasts = self._snapshot_toasts()
                 dispatched_at = time.time()
 
+                self._emit_status("ag_working", f"Phase {phase_id}/{len(phases)}")
                 self._notify(
                     player,
                     f"Dispatching Phase {phase_id}/{len(phases)}: {phase_title} (attempt {attempt}).",
@@ -862,6 +1039,7 @@ class DevAssistantController:
                         self._state["status"] = "blocked"
                         phase["status"] = "blocked"
                         self._save_state()
+                    self._emit_status("blocked", f"Phase {phase_id} dispatch failed")
                     self._notify(
                         player,
                         f"Phase {phase_id} dispatch blocked: {sub.get('message', 'submit failed')}",
@@ -874,24 +1052,34 @@ class DevAssistantController:
                 with self._lock:
                     self._state["status"] = "waiting_antigravity"
                     self._save_state()
+                self._emit_status("ag_working", f"Phase {phase_id}/{len(phases)}")
                 self._notify(player, f"Waiting for Antigravity report on Phase {phase_id}.", speak=False)
 
-                wait_state, report = self._wait_for_phase_report(report_path, dispatched_at, player)
+                wait_state, report = self._wait_for_phase_report(
+                    report_path,
+                    dispatched_at,
+                    player,
+                    baseline_toasts=baseline_toasts,
+                    phase_label=f"Phase {phase_id}",
+                )
                 if wait_state == "stopped":
                     with self._lock:
                         self._state["status"] = "stopped"
                         self._save_state()
+                    self._emit_status("idle", "")
                     return
                 if wait_state == "paused":
                     with self._lock:
                         self._state["status"] = "paused"
                         self._save_state()
+                    self._emit_status("paused", f"Phase {phase_id} paused")
                     self._notify(player, f"Paused while waiting on Phase {phase_id}.", speak=True)
                     return
                 if wait_state == "limit_hit":
                     with self._lock:
                         self._state["status"] = "paused_limit"
                         self._save_state()
+                    self._emit_status("quota_hit", f"Phase {phase_id} limit hit")
                     self._notify(
                         player,
                         f"LIMIT_HIT in Antigravity on Phase {phase_id}: {report.get('text', '')}",
@@ -902,18 +1090,24 @@ class DevAssistantController:
                     return
                 if wait_state in ("toast_no_report", "timeout"):
                     with self._lock:
-                        self._state["status"] = "blocked" if wait_state == "toast_no_report" else "paused"
+                        self._state["status"] = "paused"
                         self._save_state()
+                    self._emit_status("paused", wait_state)
                     self._notify(
                         player,
-                        f"Phase {phase_id} stopped ({wait_state}): {report.get('text', '')}",
+                        f"Phase {phase_id} paused ({wait_state}): Stopped waiting — NOT retrying automatically. "
+                        f"Say 'resume dev assistant' or check {report_path}.",
                         speak=True,
-                        level="blocked",
+                        level="warning",
                         record_milestone=True,
                     )
                     return
 
-                self._notify(player, f"Report detected for Phase {phase_id} (STATUS={report.get('status')}). Running checks.", speak=False)
+                self._notify(
+                    player,
+                    f"Report detected for Phase {phase_id} (STATUS={report.get('status')}). Running checks.",
+                    speak=False,
+                )
                 check_results: list[dict[str, Any]] = []
                 for cmd in phase.get("checks") or []:
                     res = self._command_runner(root_dir, cmd)
@@ -923,6 +1117,7 @@ class DevAssistantController:
                             self._state["status"] = "awaiting_command_approval"
                             self._state["pending_command"] = cmd
                             self._save_state()
+                        self._emit_status("awaiting_command_approval", cmd[:32])
                         self._notify(
                             player,
                             f"Phase {phase_id} check requires approval: {cmd}",
@@ -934,6 +1129,7 @@ class DevAssistantController:
                 with self._lock:
                     self._state["status"] = "reviewing"
                     self._save_state()
+                self._emit_status("reviewing", f"Phase {phase_id}/{len(phases)}")
                 self._notify(player, f"Reviewing Phase {phase_id} with {MODEL_NAME}.", speak=False)
 
                 verdict = self.review_phase_result(phase, report, check_results, player=player)
@@ -969,10 +1165,12 @@ class DevAssistantController:
                     self._notify(player, f"Phase {phase_id} PASSED: {summary}", speak=True, record_milestone=True)
                     continue
                 if decision == "ALL_DONE":
+                    self._emit_status("completed", summary[:36])
                     self._notify(player, f"ALL_DONE — Phase {phase_id}: {summary}", speak=True, record_milestone=True)
                     return
                 if decision == "FIX_RETRY":
                     if int(self._state.get("retry_count") or 0) > max_retries:
+                        self._emit_status("blocked", f"Max retries ({max_retries})")
                         self._notify(
                             player,
                             f"Phase {phase_id} reached max retries ({max_retries}). Stopped for review: {summary}",
@@ -988,6 +1186,7 @@ class DevAssistantController:
                     )
                     continue
 
+                self._emit_status("blocked", summary[:36])
                 self._notify(
                     player,
                     f"Phase {phase_id} BLOCKED: {summary}",
@@ -1003,6 +1202,7 @@ class DevAssistantController:
             with self._lock:
                 self._state["status"] = "blocked"
                 self._save_state()
+            self._emit_status("error", str(exc)[:36])
             self._notify(
                 player,
                 f"Dev Assistant error: {exc}",
@@ -1011,6 +1211,197 @@ class DevAssistantController:
                 record_milestone=True,
             )
 
+    def _run_gui_bridge_loop(self, player: Any) -> None:
+        self._stop_event.clear()
+        self._pause_event.clear()
+        cycles = 0
+        max_cycles = int(self._state.get("max_cycles") or DEFAULT_MAX_CYCLES)
+        root_dir = str(self._state.get("root_dir") or "").strip()
+
+        try:
+            while not self._stop_event.is_set() and cycles < max_cycles:
+                if self._pause_event.is_set():
+                    with self._lock:
+                        self._state["status"] = "paused"
+                        self._save_state()
+                    self._emit_status("paused", "Bridge paused")
+                    self._notify(player, "GUI bridge paused at checkpoint.", speak=True)
+                    return
+
+                self._emit_status("watching_gemini", f"Cycle {cycles + 1}/{max_cycles}")
+                with self._lock:
+                    self._state["status"] = "watching_gemini"
+                    self._save_state()
+
+                # Wait until Gemini returns a new non-duplicate [[VISION_TASK]] block
+                task: Optional[dict[str, Any]] = None
+                wait_start = time.monotonic()
+                while not self._stop_event.is_set():
+                    if self._pause_event.is_set():
+                        with self._lock:
+                            self._state["status"] = "paused"
+                            self._save_state()
+                        self._emit_status("paused", "Bridge paused")
+                        return
+                    busy_info = self._gemini_busy_fn("gemini") or {"busy": False}
+                    if not busy_info.get("busy"):
+                        res = self._read_gemini_fn(source="gemini", restore_clipboard=True, player=player)
+                        if res.get("ok"):
+                            parsed = parse_vision_task_block(res.get("text", ""))
+                            if parsed is not None:
+                                last_hash = str(self._state.get("last_seen_task_hash") or "")
+                                if parsed["hash"] != last_hash:
+                                    task = parsed
+                                    break
+                    if (time.monotonic() - wait_start) >= self._gemini_stall_timeout_s:
+                        with self._lock:
+                            self._state["status"] = "paused"
+                            self._save_state()
+                        self._emit_status("paused", "No new Gemini task")
+                        self._notify(
+                            player,
+                            "GUI bridge paused (gemini_timeout): Stopped waiting — NOT retrying automatically.",
+                            speak=True,
+                            level="warning",
+                        )
+                        return
+                    self._stop_event.wait(self._gemini_wait_poll_s)
+
+                if task is None:
+                    return
+
+                with self._lock:
+                    self._state["last_seen_task_hash"] = task["hash"]
+                    if task.get("root_dir"):
+                        root_dir = task["root_dir"]
+                        self._state["root_dir"] = root_dir
+                    self._save_state()
+
+                t_type = task["type"]
+                cycles += 1
+
+                if t_type == "DONE":
+                    with self._lock:
+                        self._state["status"] = "completed"
+                        self._save_state()
+                    summary = task.get("summary") or "Gemini marked task complete."
+                    self._emit_status("completed", summary[:36])
+                    self._notify(player, f"GUI bridge DONE: {summary}", speak=True, record_milestone=True)
+                    return
+
+                if t_type == "NEED_USER":
+                    reason = task.get("reason") or task.get("summary") or "User input required."
+                    with self._lock:
+                        self._state["status"] = "blocked"
+                        self._save_state()
+                    self._emit_status("paused", reason[:36])
+                    self._notify(
+                        player,
+                        f"GUI bridge paused (NEED_USER): {reason}",
+                        speak=True,
+                        level="warning",
+                        record_milestone=True,
+                    )
+                    return
+
+                if t_type == "COMMAND":
+                    cmd = task.get("body", "").strip()
+                    target_root = task.get("root_dir") or root_dir
+                    self._emit_status("running", cmd[:32])
+                    res = self._command_runner(target_root, cmd)
+                    if res.get("blocked"):
+                        with self._lock:
+                            self._state["status"] = "awaiting_command_approval"
+                            self._state["pending_command"] = cmd
+                            self._save_state()
+                        self._emit_status("awaiting_command_approval", cmd[:32])
+                        self._notify(
+                            player,
+                            f"GUI bridge paused: command requires approval ({cmd}).",
+                            speak=True,
+                            level="warning",
+                        )
+                        return
+                    formatted = format_command_result(res)
+                    self._persist_terminal_output(target_root, formatted)
+                    self._send_gemini_fn(formatted, auto_submit=True, source="gemini", player=player)
+                    self._notify(player, f"Ran command silently and sent result back to Gemini.", speak=False)
+                    continue
+
+                if t_type == "PROMPT":
+                    target_root = task.get("root_dir") or root_dir
+                    phase_num = int(task["phase"]) if str(task.get("phase", "")).isdigit() else cycles
+                    phase_obj = {
+                        "id": phase_num,
+                        "title": task.get("title") or f"Bridge Phase {phase_num}",
+                        "prompt": task.get("body", ""),
+                        "checks": [],
+                    }
+                    prompt_text = build_phase_prompt(target_root, phase_obj, max_cycles, attempt=1)
+                    report_path = Path(target_root) / ".vision_relay" / f"phase_{phase_num}_report.md"
+                    report_path.parent.mkdir(parents=True, exist_ok=True)
+                    baseline_toasts = self._snapshot_toasts()
+                    dispatched_at = time.time()
+                    self._phase_started_m = time.monotonic()
+
+                    self._emit_status("ag_working", f"Phase {phase_num}")
+                    sub = self._submit_fn(prompt_text, auto_submit=True, player=player)
+                    if not sub.get("ok"):
+                        with self._lock:
+                            self._state["status"] = "blocked"
+                            self._save_state()
+                        self._emit_status("blocked", "Antigravity dispatch failed")
+                        self._notify(
+                            player,
+                            f"GUI bridge dispatch blocked: {sub.get('message', '')}",
+                            speak=True,
+                            level="blocked",
+                        )
+                        return
+
+                    wait_state, report = self._wait_for_phase_report(
+                        report_path,
+                        dispatched_at,
+                        player,
+                        baseline_toasts=baseline_toasts,
+                        phase_label=f"Phase {phase_num}",
+                    )
+                    if wait_state != "ready":
+                        status_key = "paused_limit" if wait_state == "limit_hit" else "paused"
+                        with self._lock:
+                            self._state["status"] = status_key
+                            self._save_state()
+                        self._emit_status("quota_hit" if wait_state == "limit_hit" else "paused", wait_state)
+                        self._notify(
+                            player,
+                            f"Phase {phase_num} paused ({wait_state}): Stopped waiting — NOT retrying automatically. "
+                            f"Say 'resume dev assistant' or check {report_path}.",
+                            speak=True,
+                            level="warning",
+                        )
+                        return
+
+                    reply = redact_sensitive_text(str(report.get("text", "")))
+                    self._send_gemini_fn(reply, auto_submit=True, source="gemini", player=player)
+                    self._notify(player, f"Sent Phase {phase_num} report back to Gemini.", speak=False)
+
+            with self._lock:
+                self._state["status"] = "paused"
+                self._save_state()
+            self._emit_status("paused", f"Max cycles ({max_cycles})")
+            self._notify(
+                player,
+                f"GUI bridge reached max_cycles ({max_cycles}) and paused cleanly.",
+                speak=True,
+                level="warning",
+            )
+        except Exception as exc:
+            with self._lock:
+                self._state["status"] = "blocked"
+                self._save_state()
+            self._emit_status("error", str(exc)[:36])
+            self._notify(player, f"GUI bridge error: {exc}", speak=True, level="error")
+
     def stop(self) -> str:
         self._stop_event.set()
         self._pause_event.clear()
@@ -1018,9 +1409,16 @@ class DevAssistantController:
         if worker is not None and worker.is_alive():
             worker.join(timeout=3.0)
         with self._lock:
-            if self._state.get("status") in ("running", "waiting_antigravity", "reviewing", "planning"):
+            if self._state.get("status") in (
+                "running",
+                "waiting_antigravity",
+                "watching_gemini",
+                "reviewing",
+                "planning",
+            ):
                 self._state["status"] = "stopped"
                 self._save_state()
+        self._emit_status("idle", "")
         return "Dev Assistant stopped cleanly."
 
     def status_summary(self) -> str:
@@ -1030,8 +1428,8 @@ class DevAssistantController:
         owner = get_owner_name() or "Owner"
         assistant = get_assistant_name() or "VISION"
         return (
-            f"{assistant} Dev Assistant for {owner}: status={s.get('status')}, "
-            f"phase={s.get('current_phase')}/{s.get('total_phases')}, "
+            f"{assistant} Dev Assistant for {owner}: mode={s.get('mode')}, "
+            f"status={s.get('status')}, phase={s.get('current_phase')}/{s.get('total_phases')}, "
             f"quota={q['requests_today']}/{q['daily_request_cap']} today, "
             f"last_event={s.get('last_event')}"
         )
@@ -1045,6 +1443,11 @@ class DevAssistantController:
         num_phases: int = DEFAULT_NUM_PHASES,
         command: str = "",
         auto_start: bool = False,
+        mode: str = "",
+        terminal_source: str = "auto",
+        copy_output: bool = False,
+        analyze: bool = False,
+        question: str = "",
         player: Any = None,
     ) -> str:
         if player is not None:
@@ -1055,8 +1458,9 @@ class DevAssistantController:
             root = str(root_dir or self._state.get("root_dir") or "").strip().strip('"').strip("'")
             exists = bool(root and os.path.isdir(root))
             n = max(MIN_PHASES, min(MAX_PHASES, int(num_phases or DEFAULT_NUM_PHASES)))
+            eff_mode = (mode or self._state.get("mode") or "hybrid").strip().lower()
             return (
-                f"[DEV_ASSISTANT DRY RUN] root_dir={root!r} (exists={exists}), "
+                f"[DEV_ASSISTANT DRY RUN] mode={eff_mode}, root_dir={root!r} (exists={exists}), "
                 f"num_phases={n}, model={MODEL_NAME}, side_effects=none."
             )
 
@@ -1068,11 +1472,49 @@ class DevAssistantController:
             with self._lock:
                 self._state["status"] = "paused"
                 self._save_state()
+            self._emit_status("paused", "Pause requested")
             self._notify(player, "Pause requested — holding after current step.", speak=False)
             return "Dev Assistant pause requested."
 
         if act == "stop":
             return self.stop()
+
+        if act == "copy_terminal_result":
+            src = (terminal_source or "auto").strip().lower()
+            if src == "stored":
+                text = str(self._state.get("last_command_result") or "")
+            else:
+                text = self._terminal_capture_fn(max_chars=DEFAULT_REPORT_MAX_CHARS, player=player)
+                if not text.strip():
+                    text = str(self._state.get("last_command_result") or "")
+            safe = redact_sensitive_text(text)
+            if not safe.strip():
+                return "No terminal output available to copy."
+            self._persist_terminal_output(root_dir or str(self._state.get("root_dir") or ""), safe)
+            if copy_output:
+                try:
+                    from actions.clipboard_transform import _write_clipboard_text
+
+                    _write_clipboard_text(safe)
+                except Exception:
+                    pass
+            if analyze:
+                return self.dispatch("analyze_terminal", question=question, player=player)
+            return f"Captured {len(safe)} chars of terminal output (redacted)."
+
+        if act == "analyze_terminal":
+            text = str(self._state.get("last_command_result") or "").strip()
+            if not text:
+                text = redact_sensitive_text(
+                    self._terminal_capture_fn(max_chars=DEFAULT_REPORT_MAX_CHARS, player=player)
+                )
+            if not text:
+                return "No terminal output available to analyze."
+            q = (question or "Summarize any errors, root cause, and next fix.").strip()
+            try:
+                return self._call_gemini_guarded(f"{q}\n\nTerminal output:\n{text}", player=player)
+            except Exception as exc:
+                return f"Terminal analysis failed: {exc}"
 
         if act == "skip_phase":
             with self._lock:
@@ -1094,12 +1536,12 @@ class DevAssistantController:
                     self._state["pending_command"] = command
                     self._state["status"] = "awaiting_command_approval"
                     self._save_state()
+                self._emit_status("awaiting_command_approval", command[:32])
                 self._notify(player, f"Command blocked for approval: {command}", speak=True, level="warning")
                 return res["stderr"]
-            return (
-                f"Command exit={res.get('exit_code')} ok={res.get('ok')}.\n"
-                f"STDOUT: {res.get('stdout', '')[:500]}\nSTDERR: {res.get('stderr', '')[:500]}"
-            ).strip()
+            formatted = format_command_result(res)
+            self._persist_terminal_output(root, formatted)
+            return formatted
 
         if act == "approve_command":
             with self._lock:
@@ -1110,10 +1552,9 @@ class DevAssistantController:
             if not pending:
                 return "No pending command awaiting approval."
             res = self._command_runner(root, pending, allow_destructive=True)
-            return (
-                f"Approved command exit={res.get('exit_code')} ok={res.get('ok')}.\n"
-                f"STDOUT: {res.get('stdout', '')[:500]}\nSTDERR: {res.get('stderr', '')[:500]}"
-            ).strip()
+            formatted = format_command_result(res)
+            self._persist_terminal_output(root, formatted)
+            return formatted
 
         if act == "plan":
             try:
@@ -1128,9 +1569,26 @@ class DevAssistantController:
             except Exception as exc:
                 return f"Planning failed: {exc}"
 
-        if act in ("start", "resume"):
+        if act in ("start_bridge", "start", "resume"):
             if self._worker is not None and self._worker.is_alive():
                 return "Dev Assistant worker is already running."
+
+            use_bridge = act == "start_bridge" or (mode or "").strip().lower() == "gui_bridge"
+            if use_bridge:
+                with self._lock:
+                    self._state["mode"] = "gui_bridge"
+                    if root_dir.strip():
+                        self._state["root_dir"] = root_dir.strip().strip('"').strip("'")
+                    self._save_state()
+                self._worker = threading.Thread(
+                    target=self._run_gui_bridge_loop,
+                    args=(player,),
+                    daemon=True,
+                    name="vision-dev-bridge",
+                )
+                self._worker.start()
+                return "Started Dev Assistant GUI bridge (watching Gemini -> Antigravity -> Terminal)."
+
             if act == "start" and idea.strip() and root_dir.strip():
                 try:
                     self.plan_phases(idea=idea, root_dir=root_dir, num_phases=num_phases, player=player)
@@ -1142,7 +1600,7 @@ class DevAssistantController:
                 return "No saved plan found — provide an idea and root_dir first."
 
             self._worker = threading.Thread(
-                target=self._run_loop,
+                target=self._run_hybrid_loop,
                 args=(player,),
                 daemon=True,
                 name="vision-dev-assistant",

@@ -750,15 +750,26 @@ def _focus_antigravity_input(vscode_hwnd: int, player: Any = None) -> bool:
         return False
     try:
         img_bytes, _ = _capture_region_png(rect)
-        print(f"[DEV_RELAY] Antigravity Vision capture win_rect={rect} bytes={len(img_bytes)}")
+        cap_size = None
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(img_bytes)) as _im:
+                cap_size = _im.size
+        except Exception:
+            cap_size = None
+        print(f"[DEV_RELAY] Antigravity Vision capture win_rect={rect} capture_size={cap_size} bytes={len(img_bytes)}")
         coords = _ask_gemini_vision_coords(
             img_bytes,
             "Locate the center of the Antigravity chat input box labeled 'Ask anything, @ to mention, / for actions' inside this VS Code window.",
         )
         if coords is not None:
-            sx, sy = _click_screen_point_in_rect(coords[0], coords[1], rect, hover_s=0.12)
+            sx, sy = _click_screen_point_in_rect(
+                coords[0], coords[1], rect, capture_size=cap_size, hover_s=0.10
+            )
             _log(player, f"[DEV_RELAY] Vision Antigravity input click win_rect={rect} -> ({sx}, {sy})")
-            time.sleep(0.2)
+            time.sleep(0.18)
             return True
     except Exception as exc:
         print(f"[DEV_RELAY] Antigravity Vision fallback error: {exc}")
@@ -1084,3 +1095,444 @@ def relay_to_vscode(
     _log(player, f"[DEV_RELAY] {summary}")
     record_task("dev_relay", "Complete", detail=f"{src_lbl} -> {tgt_lbl} ({char_count}c)")
     return summary
+
+
+_TERMINAL_BLOCK_PROMPT_RE = re.compile(
+    r"^(?:PS\s+(?:[A-Za-z]:\\[^>]*|>)\s*>|PS>|[A-Za-z]:\\[^>]*>|\$\s+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_latest_terminal_block(raw_text: str, max_chars: int = 4000) -> str:
+    """Return the latest command/output block from captured terminal text.
+
+    Splits on shell prompt markers (PowerShell, CMD, POSIX) and returns the
+    last non-empty block. Falls back to the trailing `max_chars` characters if
+    no prompt markers are found.
+    """
+    norm = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.strip():
+        return ""
+
+    limit = max(1, int(max_chars or 4000))
+    lines = norm.splitlines()
+    prompt_indices = [
+        i for i, ln in enumerate(lines) if _TERMINAL_BLOCK_PROMPT_RE.match(ln.strip())
+    ]
+
+    if prompt_indices:
+        # Walk backwards to find the latest prompt line that has content on or after it
+        for idx in reversed(prompt_indices):
+            block = "\n".join(lines[idx:]).strip()
+            if block:
+                return block[-limit:] if len(block) > limit else block
+
+    trimmed = norm.strip()
+    return trimmed[-limit:] if len(trimmed) > limit else trimmed
+
+
+def capture_vscode_terminal_output(
+    max_chars: int = 4000,
+    player: Any = None,
+    *,
+    _focus_vscode_fn: Optional[Callable[[], bool]] = None,
+    _terminal_focus_fn: Optional[Callable[[], None]] = None,
+    _hotkey_fn: Optional[Callable[..., Any]] = None,
+    _clipboard_read_fn: Optional[Callable[[], Optional[str]]] = None,
+    _clipboard_write_fn: Optional[Callable[[str], None]] = None,
+    _enter_fn: Optional[Callable[[], None]] = None,
+) -> str:
+    """Capture the latest output block from VS Code's Integrated Terminal.
+
+    Uses Command Palette (`Terminal: Focus Terminal` / `Terminal: Select All`)
+    plus `Ctrl+C`, never presses bare Windows keys, and restores the previous
+    clipboard text after reading.
+    """
+    focus_vs = _focus_vscode_fn
+    if focus_vs is None:
+        vs_hwnd = find_existing_app_hwnd("vscode")
+        if not vs_hwnd:
+            msg = "VS Code is not running — could not capture terminal output."
+            _log(player, f"[DEV_RELAY] {msg}")
+            return msg
+        focus_vs = lambda: focus_existing_app_window("vscode")
+
+    if not focus_vs():
+        msg = "Could not focus VS Code to capture terminal output."
+        _log(player, f"[DEV_RELAY] {msg}")
+        return msg
+    time.sleep(0.2)
+
+    read_cb = _clipboard_read_fn or _read_clipboard_text_safe
+    write_cb = _clipboard_write_fn or _write_clipboard_text
+    prev_clip = read_cb() or ""
+
+    if _hotkey_fn is not None:
+        hk = _hotkey_fn
+    else:
+        import pyautogui
+
+        hk = pyautogui.hotkey
+    if _enter_fn is not None:
+        press_enter = _enter_fn
+    else:
+        import pyautogui
+
+        press_enter = lambda: pyautogui.press("enter")
+
+    def _paste_cmd(txt: str) -> None:
+        write_cb(txt)
+        time.sleep(0.08)
+        hk("ctrl", "v")
+
+    try:
+        if _terminal_focus_fn is not None:
+            _terminal_focus_fn()
+        else:
+            _focus_vscode_terminal(hk, _paste_cmd, press_enter)
+
+        hk("ctrl", "shift", "p")
+        time.sleep(0.2)
+        _paste_cmd("Terminal: Select All")
+        time.sleep(0.15)
+        press_enter()
+        time.sleep(0.2)
+        hk("ctrl", "c")
+
+        captured: Optional[str] = None
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            cur = read_cb() or ""
+            if cur and cur != prev_clip:
+                captured = cur
+                break
+            time.sleep(0.05)
+        if captured is None:
+            captured = read_cb() or ""
+    except Exception as exc:
+        msg = f"Failed to capture VS Code terminal output: {exc}"
+        _log(player, f"[DEV_RELAY] {msg}")
+        return msg
+    finally:
+        if prev_clip:
+            try:
+                write_cb(prev_clip)
+            except Exception:
+                pass
+
+    extracted = _extract_latest_terminal_block(captured, max_chars=max_chars)
+    if not extracted:
+        msg = "Captured terminal output was empty."
+        _log(player, f"[DEV_RELAY] {msg}")
+        return msg
+
+    _log(player, f"[DEV_RELAY] Captured terminal output ({len(extracted)} chars).")
+    return extracted
+
+
+def _get_idle_seconds() -> float:
+    """Return seconds since the last keyboard or mouse input via Win32 GetLastInputInfo."""
+    if sys.platform != "win32":
+        return 999.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        kernel32.GetTickCount.argtypes = []
+        kernel32.GetTickCount.restype = wintypes.DWORD
+
+        info = LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 999.0
+        elapsed_ms = (int(kernel32.GetTickCount()) - int(info.dwTime)) & 0xFFFFFFFF
+        return max(0.0, elapsed_ms / 1000.0)
+    except Exception:
+        return 999.0
+
+
+def _set_foreground_hwnd(hwnd: int) -> bool:
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        return bool(user32.SetForegroundWindow(wintypes.HWND(int(hwnd))))
+    except Exception:
+        return False
+
+
+def _set_cursor_pos(x: int, y: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.SetCursorPos.restype = ctypes.c_bool
+        return bool(user32.SetCursorPos(int(x), int(y)))
+    except Exception:
+        return False
+
+
+class PoliteFocusContext:
+    """Temporarily borrow foreground focus/cursor and restore them on exit.
+
+    Waits briefly when the user has typed or moved the mouse less than
+    ``idle_threshold_s`` ago so multitasking is not interrupted mid-word.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_threshold_s: float = 1.8,
+        max_idle_wait_s: float = 10.0,
+        poll_s: float = 0.25,
+        stop_event: Any = None,
+        notify_fn: Optional[Callable[[str], None]] = None,
+        get_fg_fn: Optional[Callable[[], int]] = None,
+        set_fg_fn: Optional[Callable[[int], bool]] = None,
+        get_cursor_fn: Optional[Callable[[], tuple[int, int]]] = None,
+        set_cursor_fn: Optional[Callable[[int, int], bool]] = None,
+        get_idle_s_fn: Optional[Callable[[], float]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+    ):
+        self._idle_threshold_s = max(0.0, float(idle_threshold_s))
+        self._max_idle_wait_s = max(0.0, float(max_idle_wait_s))
+        self._poll_s = max(0.05, float(poll_s))
+        self._stop_event = stop_event
+        self._notify_fn = notify_fn
+        self._get_fg = get_fg_fn or _get_foreground_hwnd
+        self._set_fg = set_fg_fn or _set_foreground_hwnd
+        self._get_cursor = get_cursor_fn or _get_cursor_pos
+        self._set_cursor = set_cursor_fn or _set_cursor_pos
+        self._get_idle_s = get_idle_s_fn or _get_idle_seconds
+        self._sleep = sleep_fn or time.sleep
+        self.prev_hwnd: int = 0
+        self.prev_cursor: tuple[int, int] = (0, 0)
+
+    def __enter__(self) -> "PoliteFocusContext":
+        notified = False
+        deadline = time.monotonic() + self._max_idle_wait_s
+        while self._max_idle_wait_s > 0.0:
+            if self._stop_event is not None and self._stop_event.is_set():
+                break
+            idle_s = float(self._get_idle_s())
+            if idle_s >= self._idle_threshold_s:
+                break
+            if not notified and self._notify_fn is not None:
+                notified = True
+                try:
+                    self._notify_fn("Switching in a moment...")
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(self._poll_s)
+
+        try:
+            self.prev_hwnd = int(self._get_fg() or 0)
+        except Exception:
+            self.prev_hwnd = 0
+        try:
+            cur = self._get_cursor()
+            self.prev_cursor = (int(cur[0]), int(cur[1]))
+        except Exception:
+            self.prev_cursor = (0, 0)
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if self.prev_hwnd:
+            try:
+                self._set_fg(self.prev_hwnd)
+            except Exception:
+                pass
+        if self.prev_cursor != (0, 0):
+            try:
+                self._set_cursor(self.prev_cursor[0], self.prev_cursor[1])
+            except Exception:
+                pass
+
+
+_GEMINI_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_GEMINI_KEY]"),
+    (re.compile(r"\bsk-[0-9A-Za-z_\-]{16,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bghp_[0-9A-Za-z]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"(?i)\b(API_KEY|GEMINI_API_KEY|PASSWORD|PASSWD|SECRET|ACCESS_TOKEN|AUTH_TOKEN|TOKEN)\s*([:=])\s*['\"]?[^\s'\"]{6,}['\"]?"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+
+def _redact_outbound(text: str) -> str:
+    out = str(text or "")
+    for pat, repl in _GEMINI_SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def read_latest_gemini_response(
+    source: str = "gemini",
+    restore_clipboard: bool = True,
+    player: Any = None,
+) -> dict[str, Any]:
+    """Read the latest assistant message from an open Gemini/Claude/ChatGPT window."""
+    src = (source or "gemini").strip().lower()
+    ai_win = _find_ai_window(src)
+    if not ai_win:
+        return {
+            "ok": False,
+            "text": "",
+            "source": src,
+            "screen_read": False,
+            "message": f"Could not find an open {src.title()} window.",
+        }
+
+    ai_hwnd = int(ai_win["hwnd"])
+    used_src = str(ai_win.get("source") or src)
+    prev_clip = _read_clipboard_text_safe() or ""
+    grabbed: Optional[str] = None
+    via_ocr = False
+
+    with PoliteFocusContext(notify_fn=lambda m: _toast(player, m)):
+        focus_existing_app_window(used_src)
+        time.sleep(0.22)
+        grabbed = _try_uia_copy_from_ai_window(ai_hwnd, kind="auto")
+        if not grabbed:
+            grabbed, via_ocr = _try_vision_copy_from_ai_window(ai_hwnd, used_src, kind="auto")
+
+    if restore_clipboard and prev_clip:
+        try:
+            _write_clipboard_text(prev_clip)
+        except Exception:
+            pass
+
+    if not grabbed or not grabbed.strip():
+        return {
+            "ok": False,
+            "text": "",
+            "source": used_src,
+            "screen_read": via_ocr,
+            "message": f"Could not read latest response from {used_src.title()}.",
+        }
+    return {
+        "ok": True,
+        "text": grabbed.strip(),
+        "source": used_src,
+        "screen_read": via_ocr,
+        "message": f"Read {len(grabbed.strip())} chars from {used_src.title()}.",
+    }
+
+
+def send_message_to_gemini(
+    text: str,
+    auto_submit: bool = True,
+    source: str = "gemini",
+    player: Any = None,
+) -> dict[str, Any]:
+    """Redact secrets and paste/submit a message to an open Gemini window."""
+    safe_text = _redact_outbound(str(text or "")).strip()
+    if not safe_text:
+        return {"ok": False, "submitted": False, "message": "Empty message — nothing sent."}
+
+    src = (source or "gemini").strip().lower()
+    ai_win = _find_ai_window(src)
+    if not ai_win:
+        return {
+            "ok": False,
+            "submitted": False,
+            "message": f"Could not find an open {src.title()} window.",
+        }
+
+    ai_hwnd = int(ai_win["hwnd"])
+    prev_clip = _read_clipboard_text_safe() or ""
+
+    try:
+        import pyautogui
+        from actions.ai_chat_opener import focus_gemini_input
+
+        with PoliteFocusContext(notify_fn=lambda m: _toast(player, m)):
+            focus_existing_app_window(src)
+            time.sleep(0.22)
+            focused = False
+            try:
+                focused = bool(focus_gemini_input(hwnd=ai_hwnd))
+            except Exception:
+                focused = False
+            if not focused:
+                rect = _get_window_rect(ai_hwnd)
+                if rect:
+                    _click_screen_point_in_rect(500, 880, rect, hover_s=0.10)
+                    time.sleep(0.15)
+            _write_clipboard_text(safe_text)
+            time.sleep(0.10)
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.15)
+            submitted = False
+            if auto_submit:
+                pyautogui.press("enter")
+                time.sleep(0.12)
+                submitted = True
+
+        if prev_clip:
+            try:
+                _write_clipboard_text(prev_clip)
+            except Exception:
+                pass
+
+        msg = (
+            f"Sent {len(safe_text)} chars to {src.title()}."
+            if submitted
+            else f"Pasted {len(safe_text)} chars into {src.title()} (not submitted)."
+        )
+        _log(player, f"[DEV_RELAY] {msg}")
+        return {"ok": True, "submitted": submitted, "message": msg}
+    except Exception as exc:
+        if prev_clip:
+            try:
+                _write_clipboard_text(prev_clip)
+            except Exception:
+                pass
+        return {
+            "ok": False,
+            "submitted": False,
+            "message": f"Failed to send message to {src.title()}: {exc}",
+        }
+
+
+def capture_gemini_busy_or_done(source: str = "gemini") -> dict[str, Any]:
+    """Best-effort UIA check for whether Gemini is still generating a response."""
+    src = (source or "gemini").strip().lower()
+    ai_win = _find_ai_window(src)
+    if not ai_win:
+        return {"busy": False, "text": "", "detail": f"{src.title()} window not found."}
+    hwnd = int(ai_win["hwnd"])
+    try:
+        import uiautomation as auto  # type: ignore
+
+        win = auto.ControlFromHandle(hwnd)
+        if win is not None:
+            for ctrl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=14):
+                ctype = getattr(ctrl, "ControlTypeName", "")
+                nm = (getattr(ctrl, "Name", "") or "").strip().lower()
+                if ctype == "ButtonControl" and ("stop response" in nm or "stop generating" in nm or nm == "stop"):
+                    return {"busy": True, "text": "", "detail": "Stop button visible."}
+    except Exception:
+        pass
+    return {"busy": False, "text": "", "detail": "No active generation indicator."}

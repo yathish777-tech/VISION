@@ -652,24 +652,29 @@ TOOL_DECLARATIONS = [
     {
         "name": "dev_assistant",
         "description": (
-            "Free Hybrid Dev Assistant that plans a project into phases via Gemini free tier (gemini-3.5-flash-lite), "
-            "dispatches each phase to VS Code Antigravity, watches for the completion report, runs safe verification "
-            "checks, reviews results, and advances/retries automatically. "
+            "Free Hybrid & Autonomous GUI Bridge Dev Assistant (Gemini <-> VS Code Antigravity <-> Terminal). "
             "Triggers in English & Tamil/Tanglish: 'start dev assistant in D:\\MyApp with this idea...', "
-            "'dev assistant status', 'pause dev assistant', 'resume dev assistant', 'stop dev assistant', "
-            "'run tests in D:\\MyApp', 'D:\\MyApp-la dev assistant start pannu', 'dev assistant status enna', "
-            "'dev assistant pause pannu', 'resume pannu'. "
-            "WAIT for the tool return value before claiming any phase completed, command ran, or limit changed."
+            "'start dev assistant bridge', 'watch Gemini and run Antigravity', "
+            "'Gemini-la irundhu Dev Assistant start pannu', 'copy terminal result', "
+            "'terminal output-a copy panni Gemini-ku anuppu', 'dev assistant status', "
+            "'pause dev assistant', 'resume dev assistant', 'stop dev assistant', 'dev assistant status enna'. "
+            "STRICT HONESTY: When paused/stopped/blocked/toast_no_report/quota_hit, state it is paused waiting "
+            "for the user — NEVER claim to be investigating or retrying automatically."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":     {"type": "STRING",  "description": "plan | start | resume | pause | stop | status | run_command | approve_command | skip_phase | dry_run"},
-                "idea":       {"type": "STRING",  "description": "Project idea or specification (used for plan/start)"},
-                "root_dir":   {"type": "STRING",  "description": "Absolute project working directory"},
-                "num_phases": {"type": "INTEGER", "description": "Number of phases (1..10, default: 5)"},
-                "command":    {"type": "STRING",  "description": "Command for run_command inside root_dir"},
-                "auto_start": {"type": "BOOLEAN", "description": "If true on action='plan', launch worker immediately (default: false)"}
+                "action":          {"type": "STRING",  "description": "plan | start | start_bridge | resume | pause | stop | status | run_command | approve_command | skip_phase | copy_terminal_result | analyze_terminal | dry_run"},
+                "idea":            {"type": "STRING",  "description": "Project idea or specification (used for plan/start)"},
+                "root_dir":        {"type": "STRING",  "description": "Absolute project working directory"},
+                "num_phases":      {"type": "INTEGER", "description": "Number of phases (1..10, default: 5)"},
+                "command":         {"type": "STRING",  "description": "Command for run_command inside root_dir"},
+                "auto_start":      {"type": "BOOLEAN", "description": "If true on action='plan', launch worker immediately (default: false)"},
+                "mode":            {"type": "STRING",  "description": "hybrid | gui_bridge"},
+                "terminal_source": {"type": "STRING",  "description": "auto | stored"},
+                "copy_output":     {"type": "BOOLEAN", "description": "Copy terminal output to clipboard"},
+                "analyze":         {"type": "BOOLEAN", "description": "Analyze captured terminal output"},
+                "question":        {"type": "STRING",  "description": "Question for analyze_terminal"}
             },
             "required": ["action"]
         }
@@ -2138,6 +2143,14 @@ class VISIONLive:
                 num_phases = int(num_phases_raw) if num_phases_raw is not None and str(num_phases_raw).isdigit() else 5
                 command = str(args.get("command", "") or "")
                 auto_start = bool(args.get("auto_start", False))
+                da_mode = str(args.get("mode", "") or "")
+                term_src = str(args.get("terminal_source", "auto") or "auto")
+                copy_out = bool(args.get("copy_output", False))
+                do_analyze = bool(args.get("analyze", False))
+                q_text = str(args.get("question", "") or "")
+                dev_assistant.set_player(self.ui)
+                if hasattr(self.ui, "update_dev_assistant_status"):
+                    dev_assistant.set_status_callback(self.ui.update_dev_assistant_status)
                 result = await loop.run_in_executor(
                     None,
                     lambda: dev_assistant.dispatch(
@@ -2147,6 +2160,11 @@ class VISIONLive:
                         num_phases=num_phases,
                         command=command,
                         auto_start=auto_start,
+                        mode=da_mode,
+                        terminal_source=term_src,
+                        copy_output=copy_out,
+                        analyze=do_analyze,
+                        question=q_text,
                         player=self.ui,
                     ),
                 )

@@ -162,12 +162,14 @@ class DynamicIslandWidget(QWidget):
     restore_requested = pyqtSignal()
     work_modes_requested = pyqtSignal()
     ambient_sound_requested = pyqtSignal(str)
+    dev_pause_toggle_requested = pyqtSignal()
     position_changed = pyqtSignal(int, int)
     mode_changed = pyqtSignal(str)
 
     _state_sig = pyqtSignal(str, bool, bool)
     _toast_sig = pyqtSignal(str)
     _media_sig = pyqtSignal(str, bool)
+    _dev_status_sig = pyqtSignal(str, str, int)
 
     _SNAP_PX = 14
 
@@ -324,6 +326,35 @@ class DynamicIslandWidget(QWidget):
 
         outer.addWidget(self._media_row)
 
+        # Compact Dev Assistant live status strip (hidden when idle/off)
+        self._dev_state = "idle"
+        self._dev_detail = ""
+        self._dev_elapsed_s = 0
+
+        self._dev_row = QWidget()
+        dev_lay = QHBoxLayout(self._dev_row)
+        dev_lay.setContentsMargins(2, 0, 2, 0)
+        dev_lay.setSpacing(6)
+
+        self._dev_lbl = QLabel("")
+        self._dev_lbl.setFont(mono_font(7, bold=True))
+        self._dev_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        dev_lay.addWidget(self._dev_lbl, stretch=1)
+
+        self._dev_pause_btn = QPushButton("PAUSE")
+        self._dev_pause_btn.setFixedHeight(18)
+        self._dev_pause_btn.setFont(mono_font(7, bold=True))
+        self._dev_pause_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._dev_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dev_pause_btn.clicked.connect(self.dev_pause_toggle_requested.emit)
+        dev_lay.addWidget(self._dev_pause_btn)
+        self._dev_row.setVisible(False)
+        outer.addWidget(self._dev_row)
+
+        self._dev_clear_tmr = QTimer(self)
+        self._dev_clear_tmr.setSingleShot(True)
+        self._dev_clear_tmr.timeout.connect(lambda: self._apply_dev_status("idle", "", 0))
+
         self._media_tmr = QTimer(self)
         self._media_tmr.setInterval(2500)
         self._media_tmr.timeout.connect(self._poll_now_playing)
@@ -331,6 +362,7 @@ class DynamicIslandWidget(QWidget):
 
         self._state_sig.connect(self.set_state)
         self._toast_sig.connect(self.set_status_text)
+        self._dev_status_sig.connect(self._apply_dev_status)
 
         self.apply_theme(self._theme)
         self.set_mode(self._mode, emit=False)
@@ -385,6 +417,78 @@ class DynamicIslandWidget(QWidget):
 
     def show_toast_threadsafe(self, text: str) -> None:
         self._toast_sig.emit(str(text))
+
+    def set_dev_status_threadsafe(self, state: str, detail: str = "", elapsed_s: int = 0) -> None:
+        """Thread-safe update of the compact Dev Assistant live indicator."""
+        self._dev_status_sig.emit(str(state or "idle"), str(detail or ""), int(elapsed_s or 0))
+
+    def _apply_dev_status(self, state: str, detail: str = "", elapsed_s: int = 0) -> None:
+        st = (state or "idle").strip().lower()
+        self._dev_state = st
+        self._dev_detail = (detail or "").strip()
+        self._dev_elapsed_s = max(0, int(elapsed_s or 0))
+        self._dev_clear_tmr.stop()
+
+        if st in ("idle", "off", "stopped"):
+            self._dev_row.setVisible(False)
+            self._dev_lbl.setText("")
+            self._refresh_visuals()
+            return
+
+        color_map = {
+            "ag_working": "#38BDF8",
+            "waiting_antigravity": "#38BDF8",
+            "running": "#38BDF8",
+            "watching_gemini": "#38BDF8",
+            "reviewing": "#38BDF8",
+            "planning": "#38BDF8",
+            "paused": "#F59E0B",
+            "warning": "#F59E0B",
+            "limit_warn": "#F59E0B",
+            "awaiting_approval": "#F59E0B",
+            "awaiting_command_approval": "#F59E0B",
+            "quota_hit": "#EF4444",
+            "paused_limit": "#EF4444",
+            "blocked": "#EF4444",
+            "error": "#EF4444",
+            "done": "#22C55E",
+            "completed": "#22C55E",
+        }
+        col = color_map.get(st, self._theme["PRI"])
+        short_tag = {
+            "ag_working": "AG",
+            "waiting_antigravity": "AG",
+            "watching_gemini": "GEM",
+            "running": "CMD",
+            "reviewing": "REV",
+            "planning": "PLAN",
+            "paused": "PAUSE",
+            "paused_limit": "LIMIT",
+            "quota_hit": "LIMIT",
+            "blocked": "ERR",
+            "error": "ERR",
+            "done": "DONE",
+            "completed": "DONE",
+        }.get(st, st.upper()[:5])
+
+        if self._mode == "small":
+            self._dev_row.setVisible(False)
+            self._glyph_lbl.setText(f"DA●{short_tag}")
+            self._glyph_lbl.setStyleSheet(f"color: {col}; background: transparent;")
+        else:
+            mins, secs = divmod(self._dev_elapsed_s, 60)
+            elapsed_txt = f" ({mins}m {secs:02d}s)" if self._dev_elapsed_s > 0 else ""
+            label_txt = f"DEV • {st.upper().replace('_', ' ')}{elapsed_txt}"
+            if self._dev_detail:
+                label_txt += f" — {self._dev_detail[:42]}"
+            self._dev_lbl.setText(label_txt)
+            self._dev_lbl.setStyleSheet(f"color: {col}; background: transparent;")
+            self._dev_pause_btn.setText("RESUME" if "pause" in st else "PAUSE")
+            self._dev_pause_btn.setVisible(self._mode == "large")
+            self._dev_row.setVisible(True)
+
+        if st in ("done", "completed"):
+            self._dev_clear_tmr.start(8000)
 
     def set_state_threadsafe(self, state: str, muted: bool = False, speaking: bool = False) -> None:
         """Thread-safe state sync helper."""

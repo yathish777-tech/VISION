@@ -3996,6 +3996,11 @@ class VISIONUI:
         if self._win._island is not None:
             self._win._island.show_toast_threadsafe(text)
 
+    def update_dev_assistant_status(self, state: str, detail: str = "", elapsed_s: int = 0) -> None:
+        """Thread-safe Dev Assistant live status indicator update on the Dynamic Island."""
+        if self._win._island is not None:
+            self._win._island.set_dev_status_threadsafe(state, detail, elapsed_s)
+
     def refresh_task_history(self) -> None:
         """Thread-safe refresh of the TASKS panel with latest persisted Task History entries."""
         self._win._task_history_sig.emit()
