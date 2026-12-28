@@ -807,6 +807,144 @@ def _try_vision_copy_from_ai_window(
     return None, False
 
 
+def _clamp_antigravity_input_y(
+    sy: int,
+    rect: tuple[int, int, int, int],
+    toolbar_px: int = 65,
+) -> int:
+    """Keep text-area clicks safely above the bottom Antigravity toolbar band."""
+    max_y = max(rect[1] + 10, rect[3] - int(toolbar_px))
+    return min(int(sy), max_y)
+
+
+def _submit_antigravity_input(
+    vscode_hwnd: int,
+    win_rect: Optional[tuple[int, int, int, int]],
+    abort_event: Any = None,
+    *,
+    _enter_fn: Optional[Callable[[], None]] = None,
+    _capture_fn: Optional[Callable[[Optional[tuple[int, int, int, int]]], tuple[bytes, str]]] = None,
+    _coords_fn: Optional[Callable[[bytes, str], Optional[tuple[int, int]]]] = None,
+    _click_fn: Optional[Callable[[int, int, float], tuple[int, int]]] = None,
+    _uia_send_fn: Optional[Callable[[int], bool]] = None,
+    _sleep_fn: Optional[Callable[[float], None]] = None,
+) -> dict[str, Any]:
+    """Verify Antigravity prompt submission via Enter, then Send-button fallback."""
+    def _aborted() -> bool:
+        return abort_event is not None and bool(abort_event.is_set())
+
+    sleeper = _sleep_fn or time.sleep
+    do_cap = _capture_fn or _capture_region_png
+    get_coords = _coords_fn or _ask_gemini_vision_coords
+    do_click = _click_fn or _win32_hover_and_click
+
+    if _enter_fn is not None:
+        press_enter = _enter_fn
+    else:
+        import pyautogui
+
+        press_enter = lambda: pyautogui.press("enter")
+
+    rect = win_rect or _get_window_rect(vscode_hwnd)
+
+    def _cap_hash() -> str:
+        if not rect:
+            return ""
+        try:
+            b, _ = do_cap(rect)
+            return _coarse_frame_hash(b)
+        except Exception:
+            return ""
+
+    # Wait for multi-line webview auto-resize before pressing Enter
+    sleeper(0.35)
+    after_paste_hash = _cap_hash()
+
+    if _aborted():
+        return {"submitted": False, "method": "none", "message": "Submission aborted by pause/stop."}
+
+    # Attempt 1: Keyboard Enter
+    try:
+        press_enter()
+        sleeper(0.75)
+    except Exception as exc:
+        print(f"[DEV_RELAY] Antigravity Enter error: {exc}")
+
+    after_enter_hash = _cap_hash()
+    if after_paste_hash and after_enter_hash and after_enter_hash != after_paste_hash:
+        print("[DEV_RELAY] Antigravity submit verified via Enter.")
+        return {"submitted": True, "method": "enter", "message": "Submitted via Enter."}
+
+    if _aborted():
+        return {"submitted": False, "method": "none", "message": "Submission aborted by pause/stop."}
+
+    # Attempt 2a: UIA lookup for Send / Submit button
+    uia_clicked = False
+    if _uia_send_fn is not None:
+        try:
+            uia_clicked = bool(_uia_send_fn(vscode_hwnd))
+        except Exception:
+            uia_clicked = False
+    else:
+        try:
+            import uiautomation as auto  # type: ignore
+
+            win = auto.ControlFromHandle(vscode_hwnd)
+            if win is not None:
+                for ctrl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=16):
+                    if getattr(ctrl, "ControlTypeName", "") != "ButtonControl":
+                        continue
+                    nm = (getattr(ctrl, "Name", "") or "").strip().lower()
+                    if nm in ("send", "submit", "send message"):
+                        ctrl.Click(simulateMove=False)
+                        uia_clicked = True
+                        print(f"[DEV_RELAY] Antigravity Send button clicked via UIA ('{nm}').")
+                        break
+        except Exception:
+            uia_clicked = False
+
+    if uia_clicked:
+        sleeper(0.75)
+        after_uia_hash = _cap_hash()
+        if after_paste_hash and after_uia_hash and after_uia_hash != after_paste_hash:
+            return {"submitted": True, "method": "send_button", "message": "Submitted via UIA Send button."}
+
+    # Attempt 2b: Vision lookup for the blue circular right-arrow Send button
+    if rect and not _aborted():
+        try:
+            img_bytes, _ = do_cap(rect)
+            cap_size = None
+            try:
+                import io
+                from PIL import Image
+
+                with Image.open(io.BytesIO(img_bytes)) as _im:
+                    cap_size = _im.size
+            except Exception:
+                cap_size = None
+            coords = get_coords(
+                img_bytes,
+                "Locate the center of the blue circular right-arrow (→) Send submit button at the bottom-right of the Antigravity input box (NOT the editor tab bar).",
+            )
+            if coords is not None and int(coords[1]) >= 450 and not _aborted():
+                actual = _click_screen_point_in_rect(
+                    int(coords[0]), int(coords[1]), rect, capture_size=cap_size, hover_s=0.12, click_fn=do_click
+                )
+                print(f"[DEV_RELAY] Antigravity Send button Vision click norm={coords} actual={actual}")
+                sleeper(0.75)
+                after_click_hash = _cap_hash()
+                if after_paste_hash and after_click_hash and after_click_hash != after_paste_hash:
+                    return {"submitted": True, "method": "send_button", "message": "Submitted via blue arrow button."}
+        except Exception as exc:
+            print(f"[DEV_RELAY] Antigravity Send button Vision fallback error: {exc}")
+
+    return {
+        "submitted": False,
+        "method": "none",
+        "message": "Prompt pasted into Antigravity, but submission was not confirmed.",
+    }
+
+
 def _focus_antigravity_input(vscode_hwnd: int, player: Any = None) -> bool:
     """Focus the VS Code Antigravity chat input box safely (never typing into editor)."""
     try:
@@ -865,11 +1003,14 @@ def _focus_antigravity_input(vscode_hwnd: int, player: Any = None) -> bool:
         print(f"[DEV_RELAY] Antigravity Vision capture win_rect={rect} capture_size={cap_size} bytes={len(img_bytes)}")
         coords = _ask_gemini_vision_coords(
             img_bytes,
-            "Locate the center of the Antigravity chat input box labeled 'Ask anything, @ to mention, / for actions' inside this VS Code window.",
+            "Locate the center of the Antigravity text entry area labeled 'Ask anything, @ to mention, / for actions' — strictly ABOVE the bottom toolbar row containing +, model selector, Turbo, mic, and →.",
         )
         if coords is not None:
+            raw_sx, raw_sy = _norm_to_screen(rect, coords[0], coords[1])
+            clamped_sy = _clamp_antigravity_input_y(raw_sy, rect, toolbar_px=65)
+            clamped_ny = int(round(((clamped_sy - rect[1]) / float(max(1, rect[3] - rect[1]))) * 1000.0))
             sx, sy = _click_screen_point_in_rect(
-                coords[0], coords[1], rect, capture_size=cap_size, hover_s=0.10
+                coords[0], clamped_ny, rect, capture_size=cap_size, hover_s=0.10
             )
             _log(player, f"[DEV_RELAY] Vision Antigravity input click win_rect={rect} -> ({sx}, {sy})")
             time.sleep(0.18)
@@ -938,8 +1079,9 @@ def submit_prompt_to_antigravity(
     prompt_text: str,
     auto_submit: bool = True,
     player: Any = None,
+    abort_event: Any = None,
 ) -> dict[str, Any]:
-    """Focus VS Code Antigravity chat input, paste `prompt_text`, and optionally submit."""
+    """Focus VS Code Antigravity chat input, paste `prompt_text`, and verify submission."""
     cleaned = clean_relay_text(prompt_text, target="antigravity")
     if not cleaned:
         return {"ok": False, "message": "Empty prompt — nothing pasted.", "submitted": False}
@@ -958,8 +1100,8 @@ def submit_prompt_to_antigravity(
         _toast(player, msg)
         return {"ok": False, "message": msg, "submitted": False}
 
-    prev_clip = _read_clipboard_text_safe() or ""
-    _write_clipboard_text(cleaned)
+    prev_clip = _safe_read_clipboard()
+    _safe_write_clipboard(cleaned)
     time.sleep(0.1)
 
     try:
@@ -967,22 +1109,27 @@ def submit_prompt_to_antigravity(
 
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.25)
-        submitted = False
-        if auto_submit:
-            pyautogui.press("enter")
-            time.sleep(0.15)
-            submitted = True
-        msg = (
-            f"Submitted prompt ({len(cleaned)} chars) to VS Code Antigravity."
-            if submitted
-            else f"Pasted prompt ({len(cleaned)} chars) into VS Code Antigravity (not submitted)."
-        )
+        if not auto_submit:
+            msg = f"Pasted prompt ({len(cleaned)} chars) into VS Code Antigravity (not submitted)."
+            _log(player, f"[DEV_RELAY] {msg}")
+            _toast(player, msg)
+            return {"ok": True, "message": msg, "submitted": False}
+
+        rect = _get_window_rect(int(vscode_hwnd))
+        sub_res = _submit_antigravity_input(int(vscode_hwnd), rect, abort_event=abort_event)
+        if sub_res.get("submitted"):
+            msg = f"Submitted prompt ({len(cleaned)} chars) to VS Code Antigravity ({sub_res.get('method')})."
+            _log(player, f"[DEV_RELAY] {msg}")
+            _toast(player, msg)
+            return {"ok": True, "message": msg, "submitted": True}
+
+        msg = sub_res.get("message") or "Prompt pasted into Antigravity, but submission was not confirmed."
         _log(player, f"[DEV_RELAY] {msg}")
-        _toast(player, msg)
-        return {"ok": True, "message": msg, "submitted": submitted}
+        _toast(player, "Antigravity submit unconfirmed")
+        return {"ok": False, "message": msg, "submitted": False}
     except Exception as exc:
         if prev_clip:
-            _write_clipboard_text(prev_clip)
+            _safe_write_clipboard(prev_clip)
         msg = f"Failed to paste prompt into Antigravity: {exc}"
         _log(player, f"[DEV_RELAY] {msg}")
         _toast(player, msg)
@@ -1153,8 +1300,21 @@ def relay_to_vscode(
         hk("ctrl", "v")
         time.sleep(0.12)
         if auto_submit:
-            press_enter()
-            did_submit = True
+            sub_res = _submit_antigravity_input(
+                int(vs_hwnd),
+                _get_window_rect(int(vs_hwnd)),
+                _enter_fn=press_enter,
+            )
+            did_submit = bool(sub_res.get("submitted"))
+            if not did_submit:
+                msg = (
+                    f"Pasted {line_count} line(s) ({char_count} chars) from {used_source.title()} into Antigravity, "
+                    "but could NOT confirm submission — please click the blue arrow or press Enter manually."
+                )
+                _toast(player, "Antigravity submit unconfirmed")
+                _log(player, f"[DEV_RELAY] {msg}")
+                record_task("dev_relay", "Not Complete", detail=msg[:100])
+                return msg
     else:
         if _terminal_focus_fn is not None:
             _terminal_focus_fn()
