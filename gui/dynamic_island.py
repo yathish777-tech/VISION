@@ -432,6 +432,9 @@ class DynamicIslandWidget(QWidget):
         if st in ("idle", "off", "stopped"):
             self._dev_row.setVisible(False)
             self._dev_lbl.setText("")
+            if self._mode == "small":
+                self.setFixedSize(*_MODE_SIZES["small"])
+                self._glyph_lbl.setMinimumWidth(0)
             self._refresh_visuals()
             return
 
@@ -473,8 +476,11 @@ class DynamicIslandWidget(QWidget):
 
         if self._mode == "small":
             self._dev_row.setVisible(False)
+            self.setFixedSize(210, _MODE_SIZES["small"][1])
+            self._glyph_lbl.setMinimumWidth(58)
             self._glyph_lbl.setText(f"DA●{short_tag}")
             self._glyph_lbl.setStyleSheet(f"color: {col}; background: transparent;")
+            self._glyph_lbl.setVisible(True)
         else:
             mins, secs = divmod(self._dev_elapsed_s, 60)
             elapsed_txt = f" ({mins}m {secs:02d}s)" if self._dev_elapsed_s > 0 else ""

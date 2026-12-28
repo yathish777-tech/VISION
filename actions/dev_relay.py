@@ -1595,19 +1595,107 @@ def read_latest_gemini_response(
     }
 
 
+def _locate_gemini_input_box(
+    hwnd: int,
+    rect: tuple[int, int, int, int],
+    *,
+    capture_fn: Optional[Callable[[Optional[tuple[int, int, int, int]]], tuple[bytes, str]]] = None,
+    coords_fn: Optional[Callable[[bytes, str], Optional[tuple[int, int]]]] = None,
+    click_fn: Optional[Callable[[int, int, float], tuple[int, int]]] = None,
+    force_bottom_fallback: bool = False,
+) -> tuple[str, tuple[int, int]]:
+    """Locate and click the bottom 'Ask Gemini' input box (never blind y=0.52)."""
+    do_cap = capture_fn or _capture_region_png
+    get_coords = coords_fn or _ask_gemini_vision_coords
+    do_click = click_fn or _win32_hover_and_click
+
+    if not force_bottom_fallback:
+        # Tier 1: UIA search inside bottom 35% of the Gemini window
+        try:
+            import uiautomation as auto  # type: ignore
+
+            win = auto.ControlFromHandle(hwnd)
+            if win is not None:
+                min_top = rect[1] + int((rect[3] - rect[1]) * 0.65)
+                for ctrl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=14):
+                    ctype = getattr(ctrl, "ControlTypeName", "")
+                    if ctype not in ("EditControl", "DocumentControl"):
+                        continue
+                    nm = (getattr(ctrl, "Name", "") or "").lower()
+                    br = getattr(ctrl, "BoundingRectangle", None)
+                    if br is not None and int(br.top) >= min_top and any(
+                        k in nm for k in ("ask gemini", "enter a prompt", "prompt", "type a message")
+                    ):
+                        cx = int((br.left + br.right) // 2)
+                        cy = int((br.top + br.bottom) // 2)
+                        actual = do_click(cx, cy, 0.12)
+                        print(f"[DEV_RELAY] Gemini input tier=UIA win_rect={rect} click=({cx}, {cy}) actual={actual}")
+                        return ("UIA", (cx, cy))
+        except Exception:
+            pass
+
+        # Tier 2: DPI-safe Vision lookup rejecting y < 400
+        try:
+            img_bytes, _ = do_cap(rect)
+            cap_size = None
+            try:
+                import io
+                from PIL import Image
+
+                with Image.open(io.BytesIO(img_bytes)) as _im:
+                    cap_size = _im.size
+            except Exception:
+                cap_size = None
+            coords = get_coords(
+                img_bytes,
+                "Locate the center of the bottom 'Ask Gemini' text input bar (NOT the chat messages above).",
+            )
+            if coords is not None and int(coords[1]) >= 400:
+                actual = _click_screen_point_in_rect(
+                    int(coords[0]), int(coords[1]), rect, capture_size=cap_size, hover_s=0.12, click_fn=do_click
+                )
+                print(
+                    f"[DEV_RELAY] Gemini input tier=Vision win_rect={rect} norm={coords} actual={actual}"
+                )
+                return ("Vision", actual)
+        except Exception as exc:
+            print(f"[DEV_RELAY] Gemini input Vision lookup failed: {exc}")
+
+    # Tier 3: Safe bottom-center fallback (y=0.90, never 0.52)
+    sx = int((rect[0] + rect[2]) // 2)
+    sy = int(rect[1] + (rect[3] - rect[1]) * 0.90)
+    actual = do_click(sx, sy, 0.12)
+    print(f"[DEV_RELAY] Gemini input tier=BottomFallback(0.90) win_rect={rect} click=({sx}, {sy}) actual={actual}")
+    return ("BottomFallback", actual)
+
+
 def send_message_to_gemini(
     text: str,
     auto_submit: bool = True,
     source: str = "gemini",
     player: Any = None,
+    abort_event: Any = None,
+    *,
+    _find_fn: Optional[Callable[[str], Optional[dict[str, Any]]]] = None,
+    _focus_fn: Optional[Callable[[str], bool]] = None,
+    _rect_fn: Optional[Callable[[int], Optional[tuple[int, int, int, int]]]] = None,
+    _capture_fn: Optional[Callable[[Optional[tuple[int, int, int, int]]], tuple[bytes, str]]] = None,
+    _coords_fn: Optional[Callable[[bytes, str], Optional[tuple[int, int]]]] = None,
+    _click_fn: Optional[Callable[[int, int, float], tuple[int, int]]] = None,
+    _hotkey_fn: Optional[Callable[..., Any]] = None,
+    _press_enter_fn: Optional[Callable[[], None]] = None,
+    _sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> dict[str, Any]:
-    """Redact secrets and paste/submit a message to an open Gemini window."""
+    """Redact secrets, focus bottom 'Ask Gemini' input, verify paste via frame hash, and submit."""
     safe_text = _redact_outbound(str(text or "")).strip()
     if not safe_text:
         return {"ok": False, "submitted": False, "message": "Empty message — nothing sent."}
+    if abort_event is not None and abort_event.is_set():
+        return {"ok": False, "submitted": False, "aborted": True, "message": "Aborted by pause/stop."}
 
     src = (source or "gemini").strip().lower()
-    ai_win = _find_ai_window(src)
+    find_ai = _find_fn or _find_ai_window
+    ai_win = find_ai(src)
     if not ai_win:
         return {
             "ok": False,
@@ -1616,40 +1704,83 @@ def send_message_to_gemini(
         }
 
     ai_hwnd = int(ai_win["hwnd"])
-    prev_clip = _read_clipboard_text_safe() or ""
+    do_focus = _focus_fn or focus_existing_app_window
+    get_rect = _rect_fn or _get_window_rect
+    do_cap = _capture_fn or _capture_region_png
+    sleeper = _sleep_fn or time.sleep
+    prev_clip = _safe_read_clipboard()
+
+    def _cap_hash(r: tuple[int, int, int, int]) -> str:
+        try:
+            b, _ = do_cap(r)
+            return _coarse_frame_hash(b)
+        except Exception:
+            return ""
 
     try:
-        import pyautogui
-        from actions.ai_chat_opener import focus_gemini_input
+        if _hotkey_fn is not None:
+            hk = _hotkey_fn
+        else:
+            import pyautogui
 
-        with PoliteFocusContext(notify_fn=lambda m: _toast(player, m)):
-            focus_existing_app_window(src)
-            time.sleep(0.22)
-            focused = False
-            try:
-                focused = bool(focus_gemini_input(hwnd=ai_hwnd))
-            except Exception:
-                focused = False
-            if not focused:
-                rect = _get_window_rect(ai_hwnd)
-                if rect:
-                    _click_screen_point_in_rect(500, 880, rect, hover_s=0.10)
-                    time.sleep(0.15)
-            _write_clipboard_text(safe_text)
-            time.sleep(0.10)
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.15)
+            hk = pyautogui.hotkey
+        if _press_enter_fn is not None:
+            press_enter = _press_enter_fn
+        else:
+            import pyautogui
+
+            press_enter = lambda: pyautogui.press("enter")
+
+        with PoliteFocusContext(stop_event=abort_event, notify_fn=lambda m: _toast(player, m)):
+            if abort_event is not None and abort_event.is_set():
+                return {"ok": False, "submitted": False, "aborted": True, "message": "Aborted by pause/stop."}
+            do_focus(src)
+            sleeper(0.22)
+            rect = get_rect(ai_hwnd)
+            if not rect:
+                return {
+                    "ok": False,
+                    "submitted": False,
+                    "message": f"Could not read window rect for {src.title()} — report NOT sent.",
+                }
+
+            before_hash = _cap_hash(rect)
+            _locate_gemini_input_box(
+                ai_hwnd, rect, capture_fn=do_cap, coords_fn=_coords_fn, click_fn=_click_fn
+            )
+            sleeper(0.12)
+            _safe_write_clipboard(safe_text)
+            sleeper(0.08)
+            hk("ctrl", "v")
+            sleeper(0.25)
+            after_paste_hash = _cap_hash(rect)
+
+            # Retry once with safe bottom-center (0.90) fallback if frame did not change
+            if before_hash and after_paste_hash and after_paste_hash == before_hash:
+                print("[DEV_RELAY] Gemini paste frame unchanged — retrying with bottom-center fallback (0.90).")
+                _locate_gemini_input_box(
+                    ai_hwnd, rect, click_fn=_click_fn, force_bottom_fallback=True
+                )
+                sleeper(0.12)
+                _safe_write_clipboard(safe_text)
+                sleeper(0.08)
+                hk("ctrl", "v")
+                sleeper(0.25)
+                after_paste_hash = _cap_hash(rect)
+
+            if before_hash and after_paste_hash and after_paste_hash == before_hash:
+                msg = "Could not focus/paste into Gemini input box — report NOT sent."
+                _log(player, f"[DEV_RELAY] {msg}")
+                return {"ok": False, "submitted": False, "message": msg}
+
             submitted = False
             if auto_submit:
-                pyautogui.press("enter")
-                time.sleep(0.12)
+                press_enter()
+                sleeper(0.8)
                 submitted = True
 
         if prev_clip:
-            try:
-                _write_clipboard_text(prev_clip)
-            except Exception:
-                pass
+            _safe_write_clipboard(prev_clip)
 
         msg = (
             f"Sent {len(safe_text)} chars to {src.title()}."
@@ -1660,10 +1791,7 @@ def send_message_to_gemini(
         return {"ok": True, "submitted": submitted, "message": msg}
     except Exception as exc:
         if prev_clip:
-            try:
-                _write_clipboard_text(prev_clip)
-            except Exception:
-                pass
+            _safe_write_clipboard(prev_clip)
         return {
             "ok": False,
             "submitted": False,

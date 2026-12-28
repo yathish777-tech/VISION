@@ -1249,6 +1249,7 @@ class DevAssistantController:
                 # Wait until Gemini returns a new non-duplicate [[VISION_TASK]] block
                 task: Optional[dict[str, Any]] = None
                 wait_start = time.monotonic()
+                poll_n = 0
                 while not self._stop_event.is_set():
                     if self._pause_event.is_set():
                         with self._lock:
@@ -1258,6 +1259,7 @@ class DevAssistantController:
                         return
                     busy_info = self._gemini_busy_fn("gemini") or {"busy": False}
                     if not busy_info.get("busy"):
+                        poll_n += 1
                         try:
                             res = self._read_gemini_fn(
                                 source="gemini",
@@ -1273,6 +1275,12 @@ class DevAssistantController:
                                 restore_clipboard=True,
                                 player=player,
                             )
+                        elapsed_wait = int(time.monotonic() - wait_start)
+                        is_unchanged = bool(res.get("unchanged"))
+                        print(
+                            f"[DEV_ASSISTANT] Waiting for Gemini reply "
+                            f"(poll {poll_n}, elapsed {elapsed_wait}s, unchanged={is_unchanged})"
+                        )
                         if res.get("aborted"):
                             with self._lock:
                                 self._state["status"] = "paused" if self._pause_event.is_set() else "stopped"
@@ -1446,7 +1454,31 @@ class DevAssistantController:
                         return
 
                     reply = redact_sensitive_text(str(report.get("text", "")))
-                    self._send_gemini_fn(reply, auto_submit=True, source="gemini", player=player)
+                    send_res = self._send_gemini_fn(reply, auto_submit=True, source="gemini", player=player)
+                    if not isinstance(send_res, dict) or not send_res.get("ok"):
+                        try:
+                            fb_path = Path(target_root) / ".vision_relay" / "last_report_for_gemini.md"
+                            fb_path.parent.mkdir(parents=True, exist_ok=True)
+                            fb_path.write_text(reply, encoding="utf-8")
+                        except Exception:
+                            pass
+                        try:
+                            from actions.dev_relay import _safe_write_clipboard
+
+                            _safe_write_clipboard(reply)
+                        except Exception:
+                            pass
+                        with self._lock:
+                            self._state["status"] = "paused"
+                            self._save_state()
+                        self._emit_status("paused", "Report not sent")
+                        self._notify(
+                            player,
+                            "Report NOT sent to Gemini — saved & copied to clipboard. Paused waiting for user.",
+                            speak=True,
+                            level="blocked",
+                        )
+                        return
                     last_gemini_frame_hash = ""
                     self._notify(player, f"Sent Phase {phase_num} report back to Gemini.", speak=False)
 
@@ -1642,6 +1674,12 @@ class DevAssistantController:
             if use_bridge:
                 with self._lock:
                     self._state["mode"] = "gui_bridge"
+                    self._state["phases"] = []
+                    self._state["current_phase"] = 0
+                    self._state["total_phases"] = 0
+                    self._state["project_name"] = "gui_bridge"
+                    self._state["pending_command"] = ""
+                    self._state["last_event"] = "Started GUI bridge"
                     if root_dir.strip():
                         self._state["root_dir"] = root_dir.strip().strip('"').strip("'")
                     self._save_state()
