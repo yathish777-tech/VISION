@@ -490,6 +490,8 @@ def _win32_hover_and_click(sx: int, sy: int, hover_s: float = 0.15) -> tuple[int
     Move pointer via Win32 SetCursorPos (same DPI space as GetWindowRect and
     GetSystemMetrics), hover briefly so React/Electron copy icons activate,
     and send a left click via mouse_event. Returns `cursor_pos_after_move`.
+    Aborts the click (without pressing mouse button) if the user actively moved
+    the cursor more than 25px away from the target during the hover.
     """
     x, y = int(sx), int(sy)
     if sys.platform != "win32":
@@ -519,10 +521,52 @@ def _win32_hover_and_click(sx: int, sy: int, hover_s: float = 0.15) -> tuple[int
     actual = _get_cursor_pos()
     res = _get_screen_resolution()
     print(f"[DEV_RELAY] Win32 move target=({x}, {y}) cursor_pos_after_move={actual} screen_res={res}")
+    if actual != (0, 0) and (abs(actual[0] - x) > 25 or abs(actual[1] - y) > 25):
+        print(
+            f"[DEV_RELAY] User mouse drift detected ({actual} vs target=({x}, {y})) — aborting click."
+        )
+        return actual
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(0.03)
     user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
     return actual
+
+
+def _coarse_frame_hash(image_bytes: bytes) -> str:
+    """Compute a coarse 32x18 grayscale SHA-1 hash so tiny pixel blinks are ignored."""
+    if not image_bytes:
+        return ""
+    try:
+        import hashlib
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            small = img.convert("L").resize((32, 18))
+            return hashlib.sha1(small.tobytes()).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _safe_read_clipboard(retries: int = 3, delay_s: float = 0.05) -> str:
+    for i in range(max(1, int(retries))):
+        try:
+            return _read_clipboard_text_safe() or ""
+        except Exception:
+            if i + 1 < retries:
+                time.sleep(delay_s)
+    return ""
+
+
+def _safe_write_clipboard(text: str, retries: int = 3, delay_s: float = 0.05) -> bool:
+    for i in range(max(1, int(retries))):
+        try:
+            _write_clipboard_text(text)
+            return True
+        except Exception:
+            if i + 1 < retries:
+                time.sleep(delay_s)
+    return False
 
 
 def _norm_to_screen(rect: tuple[int, int, int, int], nx: int, ny: int) -> tuple[int, int]:
@@ -610,18 +654,30 @@ def _try_vision_copy_from_ai_window(
     _capture_fn: Optional[Callable[[Optional[tuple[int, int, int, int]]], tuple[bytes, str]]] = None,
     _coords_fn: Optional[Callable[[bytes, str], Optional[tuple[int, int]]]] = None,
     _click_fn: Optional[Callable[[int, int, float], tuple[int, int]]] = None,
+    last_frame_hash: str = "",
+    abort_event: Any = None,
+    meta_out: Optional[dict[str, Any]] = None,
 ) -> tuple[Optional[str], bool]:
     """
     Tier 2: Focus window strictly BEFORE capture, re-read win_rect BOTH before
     and after capture (handles DPI-awareness flip e.g. 125% logical -> physical),
-    locate Copy icon via Gemini Vision (0..1000), hover 0.15s + Win32 click, and
-    poll clipboard up to 1.2s. Retries once (plus cropped refinement) if unchanged.
+    skip identical frames via coarse grayscale hash, honor abort_event before
+    every click/API call, locate Copy icon via Gemini Vision (0..1000), hover
+    0.15s + Win32 click, and poll clipboard up to 1.2s.
     """
     do_focus = _focus_fn or focus_existing_app_window
     get_rect = _rect_fn or _get_window_rect
     do_cap = _capture_fn or _capture_region_png
     get_coords = _coords_fn or _ask_gemini_vision_coords
     do_click = _click_fn or _win32_hover_and_click
+
+    def _aborted() -> bool:
+        return abort_event is not None and bool(abort_event.is_set())
+
+    if _aborted():
+        if meta_out is not None:
+            meta_out["aborted"] = True
+        return None, False
 
     do_focus(source_name)
     time.sleep(0.3)
@@ -635,10 +691,20 @@ def _try_vision_copy_from_ai_window(
         print(f"[DEV_RELAY] Tier 2 capture failed: {exc}")
         return None, False
 
-    # Re-read rect immediately AFTER capture: ImageGrab/mss may change process
-    # DPI awareness mid-run (e.g. (-7,-7,1543,871) -> (-9,-9,1929,1089)).
-    # Pick the rect whose coordinate space matches GetSystemMetrics(0, 1) so
-    # Win32 SetCursorPos(sx, sy) never overshoots or gets clamped off-screen.
+    frame_hash = _coarse_frame_hash(img_bytes)
+    if meta_out is not None:
+        meta_out["frame_hash"] = frame_hash
+    if last_frame_hash and frame_hash and frame_hash == last_frame_hash:
+        print(f"[DEV_RELAY] Tier 2 skipped unchanged frame_hash={frame_hash}")
+        if meta_out is not None:
+            meta_out["unchanged"] = True
+        return None, False
+
+    if _aborted():
+        if meta_out is not None:
+            meta_out["aborted"] = True
+        return None, False
+
     rect_after = get_rect(hwnd) or rect_before
     s_res = _get_screen_resolution()
     rect = rect_after
@@ -657,7 +723,7 @@ def _try_vision_copy_from_ai_window(
                 f"using post-capture rect matching screen_res={s_res}"
             )
 
-    print(f"[DEV_RELAY] Tier 2 captured win_rect={rect} screen_res={s_res} bytes={len(img_bytes)}")
+    print(f"[DEV_RELAY] Tier 2 captured win_rect={rect} screen_res={s_res} frame_hash={frame_hash} bytes={len(img_bytes)}")
     want = "terminal command block" if kind == "command" else ("prompt/markdown block" if kind == "prompt" else "bottom-most code/prompt block")
     coords = get_coords(
         img_bytes,
@@ -667,25 +733,57 @@ def _try_vision_copy_from_ai_window(
         nx, ny = coords
         sx, sy = _norm_to_screen(rect, nx, ny)
         print(f"[DEV_RELAY] Tier 2 copy-icon click win_rect={rect} norm=({nx}, {ny}) -> ({sx}, {sy})")
-        prev_clip = _read_clipboard_text_safe() or ""
+        prev_clip = _safe_read_clipboard()
         try:
-            do_click(sx, sy, 0.15)
+            if _aborted():
+                if meta_out is not None:
+                    meta_out["aborted"] = True
+                return None, False
+            actual1 = do_click(sx, sy, 0.15)
+            if actual1 != (0, 0) and (abs(actual1[0] - sx) > 25 or abs(actual1[1] - sy) > 25):
+                if meta_out is not None:
+                    meta_out["aborted"] = True
+                return None, False
             updated = _poll_clipboard_change(prev_clip, timeout_s=_CLIPBOARD_POLL_TIMEOUT_S)
             print(f"[DEV_RELAY] Tier 2 attempt=1 clipboard_changed={bool(updated)}")
             if updated:
                 return updated, False
 
+            if _aborted():
+                if meta_out is not None:
+                    meta_out["aborted"] = True
+                if prev_clip:
+                    _safe_write_clipboard(prev_clip)
+                return None, False
+
             # Retry 1: wait briefly and click once more (handles hover-activated React copy buttons)
             time.sleep(0.15)
-            do_click(sx, sy, 0.15)
+            actual2 = do_click(sx, sy, 0.15)
+            if actual2 != (0, 0) and (abs(actual2[0] - sx) > 25 or abs(actual2[1] - sy) > 25):
+                if meta_out is not None:
+                    meta_out["aborted"] = True
+                return None, False
             updated = _poll_clipboard_change(prev_clip, timeout_s=_CLIPBOARD_POLL_TIMEOUT_S)
             print(f"[DEV_RELAY] Tier 2 attempt=2 clipboard_changed={bool(updated)}")
             if updated:
                 return updated, False
 
+            if _aborted():
+                if meta_out is not None:
+                    meta_out["aborted"] = True
+                if prev_clip:
+                    _safe_write_clipboard(prev_clip)
+                return None, False
+
             # Retry 2: verify exact icon center on a cropped top-right region
             refined = _refine_copy_icon_in_crop(img_bytes, nx, ny, get_coords)
             if refined is not None:
+                if _aborted():
+                    if meta_out is not None:
+                        meta_out["aborted"] = True
+                    if prev_clip:
+                        _safe_write_clipboard(prev_clip)
+                    return None, False
                 rx, ry = _norm_to_screen(rect, refined[0], refined[1])
                 print(f"[DEV_RELAY] Tier 2 refined crop click norm={refined} -> ({rx}, {ry})")
                 do_click(rx, ry, 0.15)
@@ -696,7 +794,12 @@ def _try_vision_copy_from_ai_window(
         except Exception as exc:
             print(f"[DEV_RELAY] Tier 2 click error: {exc}")
         if prev_clip:
-            _write_clipboard_text(prev_clip)
+            _safe_write_clipboard(prev_clip)
+
+    if _aborted():
+        if meta_out is not None:
+            meta_out["aborted"] = True
+        return None, False
 
     extracted = _extract_visible_code_via_vision(img_bytes, kind)
     if extracted:
@@ -1391,9 +1494,22 @@ def read_latest_gemini_response(
     source: str = "gemini",
     restore_clipboard: bool = True,
     player: Any = None,
+    last_frame_hash: str = "",
+    abort_event: Any = None,
 ) -> dict[str, Any]:
     """Read the latest assistant message from an open Gemini/Claude/ChatGPT window."""
     src = (source or "gemini").strip().lower()
+    if abort_event is not None and abort_event.is_set():
+        return {
+            "ok": False,
+            "aborted": True,
+            "text": "",
+            "source": src,
+            "screen_read": False,
+            "frame_hash": "",
+            "message": "Aborted by pause/stop.",
+        }
+
     ai_win = _find_ai_window(src)
     if not ai_win:
         return {
@@ -1401,34 +1517,72 @@ def read_latest_gemini_response(
             "text": "",
             "source": src,
             "screen_read": False,
+            "frame_hash": "",
             "message": f"Could not find an open {src.title()} window.",
         }
 
     ai_hwnd = int(ai_win["hwnd"])
     used_src = str(ai_win.get("source") or src)
-    prev_clip = _read_clipboard_text_safe() or ""
+    prev_clip = _safe_read_clipboard()
     grabbed: Optional[str] = None
     via_ocr = False
+    meta: dict[str, Any] = {}
 
-    with PoliteFocusContext(notify_fn=lambda m: _toast(player, m)):
+    with PoliteFocusContext(stop_event=abort_event, notify_fn=lambda m: _toast(player, m)):
+        if abort_event is not None and abort_event.is_set():
+            return {
+                "ok": False,
+                "aborted": True,
+                "text": "",
+                "source": used_src,
+                "screen_read": False,
+                "frame_hash": "",
+                "message": "Aborted by pause/stop.",
+            }
         focus_existing_app_window(used_src)
         time.sleep(0.22)
         grabbed = _try_uia_copy_from_ai_window(ai_hwnd, kind="auto")
         if not grabbed:
-            grabbed, via_ocr = _try_vision_copy_from_ai_window(ai_hwnd, used_src, kind="auto")
+            grabbed, via_ocr = _try_vision_copy_from_ai_window(
+                ai_hwnd,
+                used_src,
+                kind="auto",
+                last_frame_hash=last_frame_hash,
+                abort_event=abort_event,
+                meta_out=meta,
+            )
 
     if restore_clipboard and prev_clip:
-        try:
-            _write_clipboard_text(prev_clip)
-        except Exception:
-            pass
+        _safe_write_clipboard(prev_clip)
 
+    frame_hash = str(meta.get("frame_hash") or "")
+    if meta.get("aborted"):
+        return {
+            "ok": False,
+            "aborted": True,
+            "text": "",
+            "source": used_src,
+            "screen_read": via_ocr,
+            "frame_hash": frame_hash,
+            "message": "Aborted by pause/stop.",
+        }
+    if meta.get("unchanged"):
+        return {
+            "ok": False,
+            "unchanged": True,
+            "text": "",
+            "source": used_src,
+            "screen_read": False,
+            "frame_hash": frame_hash,
+            "message": "Gemini window unchanged — skipped click/API call.",
+        }
     if not grabbed or not grabbed.strip():
         return {
             "ok": False,
             "text": "",
             "source": used_src,
             "screen_read": via_ocr,
+            "frame_hash": frame_hash,
             "message": f"Could not read latest response from {used_src.title()}.",
         }
     return {
@@ -1436,6 +1590,7 @@ def read_latest_gemini_response(
         "text": grabbed.strip(),
         "source": used_src,
         "screen_read": via_ocr,
+        "frame_hash": frame_hash,
         "message": f"Read {len(grabbed.strip())} chars from {used_src.title()}.",
     }
 

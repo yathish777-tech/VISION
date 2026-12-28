@@ -48,7 +48,7 @@ DEFAULT_RPM_CAP = 10
 DEFAULT_POLL_INTERVAL_S = 2.0
 DEFAULT_STALL_TIMEOUT_S = 900.0
 DEFAULT_TOAST_FLUSH_WAIT_S = 20.0
-DEFAULT_GEMINI_WAIT_POLL_S = 3.5
+DEFAULT_GEMINI_WAIT_POLL_S = 5.0
 DEFAULT_GEMINI_STALL_TIMEOUT_S = 180.0
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
@@ -1217,6 +1217,19 @@ class DevAssistantController:
         cycles = 0
         max_cycles = int(self._state.get("max_cycles") or DEFAULT_MAX_CYCLES)
         root_dir = str(self._state.get("root_dir") or "").strip()
+        last_gemini_frame_hash = ""
+        last_raw_text_hash = ""
+        no_task_polls = 0
+
+        class _AbortFlag:
+            def __init__(self, stop_ev: threading.Event, pause_ev: threading.Event):
+                self._stop_ev = stop_ev
+                self._pause_ev = pause_ev
+
+            def is_set(self) -> bool:
+                return self._stop_ev.is_set() or self._pause_ev.is_set()
+
+        abort_flag = _AbortFlag(self._stop_event, self._pause_event)
 
         try:
             while not self._stop_event.is_set() and cycles < max_cycles:
@@ -1245,14 +1258,64 @@ class DevAssistantController:
                         return
                     busy_info = self._gemini_busy_fn("gemini") or {"busy": False}
                     if not busy_info.get("busy"):
-                        res = self._read_gemini_fn(source="gemini", restore_clipboard=True, player=player)
+                        try:
+                            res = self._read_gemini_fn(
+                                source="gemini",
+                                restore_clipboard=True,
+                                player=player,
+                                last_frame_hash=last_gemini_frame_hash,
+                                abort_event=abort_flag,
+                            )
+                        except TypeError:
+                            # Backwards-compatible fallback for minimal test stubs
+                            res = self._read_gemini_fn(
+                                source="gemini",
+                                restore_clipboard=True,
+                                player=player,
+                            )
+                        if res.get("aborted"):
+                            with self._lock:
+                                self._state["status"] = "paused" if self._pause_event.is_set() else "stopped"
+                                self._save_state()
+                            self._emit_status("paused" if self._pause_event.is_set() else "idle", "Aborted")
+                            return
+                        if res.get("frame_hash"):
+                            last_gemini_frame_hash = str(res["frame_hash"])
+                        if res.get("unchanged"):
+                            self._stop_event.wait(self._gemini_wait_poll_s)
+                            continue
                         if res.get("ok"):
-                            parsed = parse_vision_task_block(res.get("text", ""))
+                            raw_txt = str(res.get("text", "") or "")
+                            parsed = parse_vision_task_block(raw_txt)
                             if parsed is not None:
                                 last_hash = str(self._state.get("last_seen_task_hash") or "")
                                 if parsed["hash"] != last_hash:
+                                    no_task_polls = 0
+                                    last_raw_text_hash = ""
                                     task = parsed
                                     break
+                            else:
+                                raw_hash = hashlib.sha256(raw_txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                                repeated = bool(raw_hash and raw_hash == last_raw_text_hash)
+                                last_raw_text_hash = raw_hash
+                                no_task_polls += 1
+                                print(
+                                    f"[DEV_ASSISTANT] No [[VISION_TASK]] block found in Gemini "
+                                    f"(poll {no_task_polls}/2) — skipping."
+                                )
+                                if no_task_polls >= 2 or repeated:
+                                    with self._lock:
+                                        self._state["status"] = "paused"
+                                        self._save_state()
+                                    self._emit_status("paused", "No [[VISION_TASK]] block")
+                                    self._notify(
+                                        player,
+                                        "Paused: Gemini's latest message has no [[VISION_TASK]] task block. "
+                                        "Paste the protocol prompt in Gemini, then say 'resume dev assistant'.",
+                                        speak=True,
+                                        level="warning",
+                                    )
+                                    return
                     if (time.monotonic() - wait_start) >= self._gemini_stall_timeout_s:
                         with self._lock:
                             self._state["status"] = "paused"
@@ -1325,6 +1388,7 @@ class DevAssistantController:
                     formatted = format_command_result(res)
                     self._persist_terminal_output(target_root, formatted)
                     self._send_gemini_fn(formatted, auto_submit=True, source="gemini", player=player)
+                    last_gemini_frame_hash = ""
                     self._notify(player, f"Ran command silently and sent result back to Gemini.", speak=False)
                     continue
 
@@ -1383,6 +1447,7 @@ class DevAssistantController:
 
                     reply = redact_sensitive_text(str(report.get("text", "")))
                     self._send_gemini_fn(reply, auto_submit=True, source="gemini", player=player)
+                    last_gemini_frame_hash = ""
                     self._notify(player, f"Sent Phase {phase_num} report back to Gemini.", speak=False)
 
             with self._lock:
